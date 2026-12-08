@@ -275,7 +275,7 @@ static char* theme_expand_macros(ThemeDefines* defines, const char* value) {
 }
 
 static bool theme_load_file(const char* theme_path, ThemeDefines* defines) {
-    nob_log(NOB_INFO, "Loading theme: %s", theme_path);
+    if (DEBUG_THEME) nob_log(NOB_INFO, "Loading theme: %s", theme_path);
     
     Nob_String_Builder sb = {0};
     if (!nob_read_entire_file(theme_path, &sb)) {
@@ -413,7 +413,7 @@ static void theme_set_int(ThemeDefines* defines, const char* name, int* target) 
         long val = strtol(*value, &endptr, 0);
         if (endptr != *value) {
             *target = (int)val;
-            nob_log(NOB_INFO, "  %s = %d", name, *target);
+            if (DEBUG_THEME) nob_log(NOB_INFO, "  %s = %d", name, *target);
         }
     }
 }
@@ -425,7 +425,7 @@ static void theme_set_float(ThemeDefines* defines, const char* name, float* targ
         float val = strtof(*value, &endptr);
         if (endptr != *value) {
             *target = val;
-            nob_log(NOB_INFO, "  %s = %f", name, *target);
+            if (DEBUG_THEME) nob_log(NOB_INFO, "  %s = %f", name, *target);
         }
     }
 }
@@ -443,7 +443,7 @@ static void theme_set_color(ThemeDefines* defines, const char* name, int* target
             target[0] = r;
             target[1] = g;
             target[2] = b;
-            nob_log(NOB_INFO, "  %s = { %d, %d, %d }", name, r, g, b);
+            if (DEBUG_THEME) nob_log(NOB_INFO, "  %s = { %d, %d, %d }", name, r, g, b);
         }
     }
 }
@@ -460,13 +460,13 @@ static void theme_set_string(ThemeDefines* defines, const char* name, char* targ
                 if (len >= target_size) len = target_size - 1;
                 memcpy(target, str, len);
                 target[len] = '\0';
-                nob_log(NOB_INFO, "  %s = \"%s\"", name, target);
+                if (DEBUG_THEME) nob_log(NOB_INFO, "  %s = \"%s\"", name, target);
                 return;
             }
         }
         strncpy(target, *value, target_size - 1);
         target[target_size - 1] = '\0';
-        nob_log(NOB_INFO, "  %s = \"%s\"", name, target);
+        if (DEBUG_THEME) nob_log(NOB_INFO, "  %s = \"%s\"", name, target);
     }
 }
 
@@ -510,7 +510,7 @@ static bool theme_load(const char* theme_path) {
         return false;
     }
     
-    nob_log(NOB_INFO, "Applying theme values:");
+    if (DEBUG_THEME) nob_log(NOB_INFO, "Applying theme values:");
     
     theme_set_string(&defines, "THEME_NAME", THEME_NAME, sizeof(THEME_NAME));
     theme_set_string(&defines, "THEME_FILE", THEME_FILE, sizeof(THEME_FILE));
@@ -604,10 +604,10 @@ static bool theme_load(const char* theme_path) {
                 THEME_FONT.path[i++] = *p++;
             THEME_FONT.path[i] = '\0';
         }
-        if (THEME_FONT.path[0])
+        if (THEME_FONT.path[0] && DEBUG_THEME)
             nob_log(NOB_INFO, "  Theme font: %s (%s)", THEME_FONT.name[0] ? THEME_FONT.name : "unnamed", THEME_FONT.path);
     } else {
-        if (THEME_FONT.path[0])
+        if (THEME_FONT.path[0] && DEBUG_THEME)
             nob_log(NOB_INFO, "  Theme font: %s (%s)", THEME_FONT.name[0] ? THEME_FONT.name : "unnamed", THEME_FONT.path);
     }
 
@@ -619,7 +619,7 @@ static bool theme_load(const char* theme_path) {
     }
     ht_free(&defines);
     
-    nob_log(NOB_INFO, "Theme loaded successfully: %s", THEME_NAME);
+    if (DEBUG_THEME) nob_log(NOB_INFO, "Theme loaded successfully: %s", THEME_NAME);
     
     return true;
 }

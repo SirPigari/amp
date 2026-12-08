@@ -24,7 +24,7 @@ BEGIN
       VALUE "FileVersion", STR(AMP_VER_MAJOR) "." STR(AMP_VER_MINOR) "." STR(AMP_VER_PATCH)
       VALUE "ProductVersion", STR(AMP_VER_MAJOR) "." STR(AMP_VER_MINOR) "." STR(AMP_VER_PATCH)
       VALUE "CompanyName", "Markofwitch"
-      VALUE "LegalCopyright", "Copyright (c) 2026 Markofwitch"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Mia Markofwitch"
       VALUE "LegalTrademarks", ""
       VALUE "Comments", "small media player"
     END
