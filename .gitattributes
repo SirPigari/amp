@@ -1,1 +1,3 @@
 thirdparty/** linguist-generated=true
+*.fs linguist-language=GLSL
+*.vs linguist-language=GLSL

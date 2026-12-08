@@ -14,6 +14,19 @@ static int ui_font_size = 18;
 static char ui_font_label[128] = "Iosevka";
 static char ui_font_path[260] = "";
 
+#define TEXT_CACHE_SIZE 256
+
+typedef struct {
+    char text[256];
+    SDL_Color color;
+    GLuint texture;
+    int width;
+    int height;
+} CachedTextEntry;
+
+static CachedTextEntry text_cache[TEXT_CACHE_SIZE] = { 0 };
+static int text_cache_count = 0;
+
 /* i just discovered this word it literally describes it perfectly */
 /* i feel like zozin */
 typedef struct {
@@ -51,6 +64,7 @@ static bool load_ui_font(const char* path, const char* label) {
     if (!font) return false;
 
     if (ui_font) TTF_CloseFont(ui_font);
+    
     ui_font = font;
 
     strncpy(ui_font_path, final_path, sizeof(ui_font_path) - 1);
@@ -64,33 +78,79 @@ static bool load_ui_font(const char* path, const char* label) {
     return true;
 }
 
-static void draw_text(SDL_Renderer* ren, int x, int y, const char* text, SDL_Color color) {
+static void draw_text(int x, int y, const char* text, SDL_Color color, int screen_w, int screen_h) {
     if (!text || !ui_font) return;
+    
+    for (int i = 0; i < text_cache_count; i++) {
+        if (strcmp(text_cache[i].text, text) == 0 &&
+            text_cache[i].color.r == color.r &&
+            text_cache[i].color.g == color.g &&
+            text_cache[i].color.b == color.b &&
+            text_cache[i].color.a == color.a) {
+            gl_render_texture(text_cache[i].texture, x, y, text_cache[i].width, text_cache[i].height, screen_w, screen_h);
+            return;
+        }
+    }
+    
     SDL_Surface* surf = TTF_RenderUTF8_Blended(ui_font, text, color);
     if (!surf) return;
-    SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
-    if (!tex) { SDL_FreeSurface(surf); return; }
-    SDL_Rect dst = { x, y, surf->w, surf->h };
+    
+    if (surf->w <= 0 || surf->h <= 0) {
+        SDL_FreeSurface(surf);
+        return;
+    }
+    
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (tex == 0) {
+        SDL_FreeSurface(surf);
+        return;
+    }
+    
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, surf->pitch / surf->format->BytesPerPixel);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, surf->w, surf->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, surf->pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    
+    gl_render_texture(tex, x, y, surf->w, surf->h, screen_w, screen_h);
+    
+    if (text_cache_count < TEXT_CACHE_SIZE) {
+        strncpy(text_cache[text_cache_count].text, text, sizeof(text_cache[0].text) - 1);
+        text_cache[text_cache_count].text[sizeof(text_cache[0].text) - 1] = '\0';
+        text_cache[text_cache_count].color = color;
+        text_cache[text_cache_count].texture = tex;
+        text_cache[text_cache_count].width = surf->w;
+        text_cache[text_cache_count].height = surf->h;
+        text_cache_count++;
+    } else {
+        glDeleteTextures(1, &tex);
+    }
+    
     SDL_FreeSurface(surf);
-    SDL_RenderCopy(ren, tex, NULL, &dst);
-    SDL_DestroyTexture(tex);
 }
 
-static void draw_text_shadow(SDL_Renderer* ren, int x, int y, const char* text, SDL_Color color) {
+static void draw_text_shadow(int x, int y, const char* text, SDL_Color color, int screen_w, int screen_h) {
     SDL_Color shadow = { THEME_SHADOW_COLOR[0], THEME_SHADOW_COLOR[1], THEME_SHADOW_COLOR[2], (Uint8)(color.a * 0.8f) };
-    draw_text(ren, x + THEME_SHADOW_OFFSET, y + THEME_SHADOW_OFFSET, text, shadow);
-    draw_text(ren, x, y, text, color);
+    draw_text(x + THEME_SHADOW_OFFSET, y + THEME_SHADOW_OFFSET, text, shadow, screen_w, screen_h);
+    draw_text(x, y, text, color, screen_w, screen_h);
 }
 
 static void draw_text_marquee(
-    SDL_Renderer* ren,
     int x, int y,
     int max_w,
     const char* text,
     SDL_Color color,
     MarqueeState* ms,
     int is_hovered,
-    Uint32 now_ms
+    Uint32 now_ms,
+    int screen_w, int screen_h
 ) {
     if (!text || !ui_font) return;
 
@@ -98,7 +158,7 @@ static void draw_text_marquee(
     TTF_SizeUTF8(ui_font, text, &text_w, &text_h);
 
     if (text_w <= max_w) {
-        draw_text_shadow(ren, x, y, text, color);
+        draw_text_shadow(x, y, text, color, screen_w, screen_h);
         ms->offset = 0;
         ms->hover_start_ms = 0;
         ms->is_hovered = 0;
@@ -149,8 +209,8 @@ static void draw_text_marquee(
 
     int char_skip = (int)ms->offset;
 
-    SDL_Rect clip = { x, y - 2, max_w, text_h + 4 };
-    SDL_RenderSetClipRect(ren, &clip);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x, screen_h - (y + text_h), max_w, text_h);
 
     if (!is_hovered || (now_ms - ms->hover_start_ms <= MARQUEE_DELAY_MS)) {
         int ellipsis_w = 0, dummy_h = 0;
@@ -183,15 +243,15 @@ static void draw_text_marquee(
         char truncated[512];
         memcpy(truncated, text, fit_bytes);
         snprintf(truncated + fit_bytes, sizeof(truncated) - fit_bytes, "%s", MARQUEE_ELLIPSIS);
-        draw_text_shadow(ren, x, y, truncated, color);
+        draw_text_shadow(x, y, truncated, color, screen_w, screen_h);
 
     } else {
         int byte_start = 0;
         BYTE_OFFSET_OF_CHAR(text, char_skip, byte_start);
-        draw_text_shadow(ren, x, y, text + byte_start, color);
+        draw_text_shadow(x, y, text + byte_start, color, screen_w, screen_h);
     }
 
-    SDL_RenderSetClipRect(ren, NULL);
+    glDisable(GL_SCISSOR_TEST);
 
     #undef BYTE_OFFSET_OF_CHAR
 }
@@ -373,7 +433,7 @@ const char* subtitle_normalize_to_utf8(
 #endif
 }
 
-static void draw_rect(SDL_Renderer* ren, SDL_Rect r, SDL_Color c);
+static void draw_rect(SDL_Rect r, SDL_Color c, int screen_w, int screen_h);
 
 typedef struct {
     char     value[TEXT_INPUT_MAX_LEN];
@@ -435,7 +495,7 @@ static void text_input_handle_event(TextInputState* ti, SDL_Event* e) {
     }
 }
 
-static void text_input_draw(SDL_Renderer* r, TextInputState* ti) {
+static void text_input_draw(TextInputState* ti, int win_w, int win_h) {
     if (!ti->active) return;
     
     int px = 20, py = 20, padding = 6;
@@ -451,15 +511,14 @@ static void text_input_draw(SDL_Renderer* r, TextInputState* ti) {
     int total_h = prompt_h + padding;
     
     SDL_Rect bg = { px, py, total_w, total_h };
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-    draw_rect(r, bg, (SDL_Color){ THEME_TEXT_INPUT_BG_COLOR[0], THEME_TEXT_INPUT_BG_COLOR[1], THEME_TEXT_INPUT_BG_COLOR[2], 200 });
+    draw_rect(bg, (SDL_Color){ THEME_TEXT_INPUT_BG_COLOR[0], THEME_TEXT_INPUT_BG_COLOR[1], THEME_TEXT_INPUT_BG_COLOR[2], 200 }, win_w, win_h);
     
-    draw_text_shadow(r, px + padding, py + padding / 2, ti->prompt,
-                      (SDL_Color){ THEME_TEXT_INPUT_PROMPT_COLOR[0], THEME_TEXT_INPUT_PROMPT_COLOR[1], THEME_TEXT_INPUT_PROMPT_COLOR[2], 255 });
+    draw_text_shadow(px + padding, py + padding / 2, ti->prompt,
+                      (SDL_Color){ THEME_TEXT_INPUT_PROMPT_COLOR[0], THEME_TEXT_INPUT_PROMPT_COLOR[1], THEME_TEXT_INPUT_PROMPT_COLOR[2], 255 }, win_w, win_h);
     
     SDL_Color content_color = ti->has_typed 
         ? (SDL_Color){ THEME_TEXT_COLOR[0], THEME_TEXT_COLOR[1], THEME_TEXT_COLOR[2], 255 }
         : (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], 200 };
-    draw_text_shadow(r, px + padding + prompt_w + padding, py + padding / 2, 
-                      content, content_color);
+    draw_text_shadow(px + padding + prompt_w + padding, py + padding / 2, 
+                      content, content_color, win_w, win_h);
 }

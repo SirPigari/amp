@@ -5,9 +5,11 @@
 #include <math.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdbool.h>
 #include "config.h"
 #include "../thirdparty/nob.h"
 #include "../thirdparty/SDL2/SDL.h"
+#include "../thirdparty/glad/glad.h"
 #include "../thirdparty/libavformat/avformat.h"
 #include "../thirdparty/libavcodec/avcodec.h"
 #include "../thirdparty/libavcodec/bsf.h"
@@ -36,13 +38,32 @@ typedef struct {
 } PacketQueue;
 
 typedef struct {
+    GLuint y;
+    GLuint u;
+    GLuint v;
+} YUVTextures;
+
+typedef struct {
+    const char* vert_src;
+    const char* frag_src;
+    const char* shader_name;
+} Shader;
+
+typedef struct {
     SDL_Window* window;
-    SDL_Renderer* renderer;
-    SDL_Texture* texture;
-    SDL_Texture* subtitle_texture;
+    SDL_GLContext gl_context;
+    YUVTextures yuv_textures;
+    GLuint subtitle_texture;
+    GLuint overlay_shader_program;
+    Shader* overlay_shader;
+    GLuint overlay_framebuffer;
+    GLuint overlay_texture;
     int width;
     int height;
     int video_ready;
+    
+    bool overlay_shader_apply_to_subs;
+    bool overlay_shader_include_letterbox;
 
     AVFormatContext* fmt_ctx;
     AVCodecContext* video_ctx;
@@ -367,13 +388,21 @@ static void vr_free_track_lists(VideoRenderer* vr) {
 static void vr_reset_stream(VideoRenderer* vr) {
     if (!vr) return;
     if (vr->subtitle_texture) {
-        SDL_DestroyTexture(vr->subtitle_texture);
-        vr->subtitle_texture = NULL;
+        glDeleteTextures(1, &vr->subtitle_texture);
+        vr->subtitle_texture = 0;
         vr->subtitle_texture_valid = 0;
     }
-    if (vr->texture) {
-        SDL_DestroyTexture(vr->texture);
-        vr->texture = NULL;
+    if (vr->yuv_textures.y) {
+        glDeleteTextures(1, &vr->yuv_textures.y);
+        vr->yuv_textures.y = 0;
+    }
+    if (vr->yuv_textures.u) {
+        glDeleteTextures(1, &vr->yuv_textures.u);
+        vr->yuv_textures.u = 0;
+    }
+    if (vr->yuv_textures.v) {
+        glDeleteTextures(1, &vr->yuv_textures.v);
+        vr->yuv_textures.v = 0;
     }
     if (vr->frame) {
         av_frame_free(&vr->frame);
@@ -752,6 +781,13 @@ static void vr_queue_passthrough_packet(VideoRenderer* vr, const AVPacket* pkt) 
     SDL_PauseAudioDevice(vr->audio_dev, 0);
 }
 
+const char* subtitle_normalize_to_utf8(
+    const char* text,
+    char* outbuf,
+    size_t outbuf_size,
+    const char** detected_encoding
+);
+
 static void vr_process_subtitle(VideoRenderer* vr, const AVPacket* pkt) {
     if (!vr || !vr->subtitle_ctx || !vr->ass_track) return;
 
@@ -831,13 +867,459 @@ static void vr_process_subtitle(VideoRenderer* vr, const AVPacket* pkt) {
     avsubtitle_free(&sub);
 }
 
-VideoRenderer* vr_create(SDL_Window* window, SDL_Renderer* renderer) {
+static struct {
+    Shader* items;
+    size_t count;
+    size_t capacity;
+} shaders = {0};
+
+static int compare_shader_names(const void* a, const void* b) {
+    return strcmp(*(const char**)a, *(const char**)b);
+}
+
+static bool find_shaders(void) {
+    char exe_dir[512];
+    get_exe_dir(exe_dir, sizeof(exe_dir));
+
+    const char* shaders_path = nob_temp_sprintf(
+        "%s" D_ASSETS "shaders/",
+        exe_dir
+    );
+
+    Nob_File_Paths files = {0};
+    if (!nob_read_entire_dir(shaders_path, &files))
+        return false;
+
+    struct {
+        const char** items;
+        size_t count;
+        size_t capacity;
+    } names = {0};
+
+    for (size_t i = 0; i < files.count; i++) {
+        const char* filename = files.items[i];
+        size_t len = strlen(filename);
+
+        if (len <= 3 || strcmp(filename + len - 3, ".fs") != 0)
+            continue;
+
+        char* name = malloc(len - 2);
+        if (!name) continue;
+
+        memcpy(name, filename, len - 3);
+        name[len - 3] = '\0';
+
+        const char* vert_path = nob_temp_sprintf(
+            "%s%s.vs", shaders_path, name
+        );
+
+        if (!nob_file_exists(vert_path)) {
+            free(name);
+            continue;
+        }
+
+        nob_da_append(&names, name);
+    }
+
+    free(files.items);
+
+    qsort(names.items, names.count, sizeof(*names.items), compare_shader_names);
+
+    for (size_t i = 0; i < names.count && shaders.count < 10; i++) {
+        const char* name = names.items[i];
+
+        const char* vert_path = nob_temp_sprintf(
+            "%s%s.vs", shaders_path, name
+        );
+
+        const char* frag_path = nob_temp_sprintf(
+            "%s%s.fs", shaders_path, name
+        );
+
+        Nob_String_Builder vert = {0};
+        Nob_String_Builder frag = {0};
+
+        if (!nob_read_entire_file(vert_path, &vert) ||
+            !nob_read_entire_file(frag_path, &frag)) {
+            nob_sb_free(vert);
+            nob_sb_free(frag);
+            continue;
+        }
+
+        nob_sb_append_null(&vert);
+        nob_sb_append_null(&frag);
+
+        char* title = strdup(name);
+
+        for (char* p = title; *p; p++) {
+            if (*p == '-' || *p == '_')
+                *p = ' ';
+        }
+
+        nob_da_append(&shaders, ((Shader) {
+            .vert_src = vert.items,
+            .frag_src = frag.items,
+            .shader_name = title,
+        }));
+    }
+
+    for (size_t i = 0; i < names.count; i++)
+        free((void*)names.items[i]);
+
+    free(names.items);
+
+    return true;
+}
+
+static GLuint gl_compile_shader(const char* src, GLenum type) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &src, NULL);
+    glCompileShader(shader);
+
+    int success;
+    char info[512];
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+    if (!success) {
+        glGetShaderInfoLog(shader, sizeof(info), NULL, info);
+        fprintf(stderr, "Shader compilation failed (%s): %s\n",
+                type == GL_VERTEX_SHADER ? "vertex" : "fragment", info);
+    }
+    return shader;
+}
+
+static GLuint gl_create_program(const char* vert_src, const char* frag_src) {
+    GLuint vert = gl_compile_shader(vert_src, GL_VERTEX_SHADER);
+    GLuint frag = gl_compile_shader(frag_src, GL_FRAGMENT_SHADER);
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vert);
+    glAttachShader(prog, frag);
+    glLinkProgram(prog);
+
+    int success;
+    char info[512];
+    glGetProgramiv(prog, GL_LINK_STATUS, &success);
+    if (!success) {
+        glGetProgramInfoLog(prog, sizeof(info), NULL, info);
+        fprintf(stderr, "Program linking failed: %s\n", info);
+    }
+
+    glDeleteShader(vert);
+    glDeleteShader(frag);
+    return prog;
+}
+
+static const char* gl_quad_vert_src = "#version 330 core\n"
+    "layout(location = 0) in vec2 position;\n"
+    "layout(location = 1) in vec2 texCoord;\n"
+    "out vec2 TexCoord;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(position, 0.0, 1.0);\n"
+    "    TexCoord = texCoord;\n"
+    "}\n";
+
+static const char* gl_quad_frag_src = "#version 330 core\n"
+    "in vec2 TexCoord;\n"
+    "out vec4 FragColor;\n"
+    "uniform sampler2D texture1;\n"
+    "void main() {\n"
+    "    FragColor = texture(texture1, TexCoord);\n"
+    "}\n";
+
+static const char* gl_yuv_frag_src = "#version 330 core\n"
+    "in vec2 TexCoord;\n"
+    "out vec4 FragColor;\n"
+    "uniform sampler2D texture_y;\n"
+    "uniform sampler2D texture_u;\n"
+    "uniform sampler2D texture_v;\n"
+    "void main() {\n"
+    "    float y = texture(texture_y, TexCoord).r;\n"
+    "    float u = texture(texture_u, TexCoord).r - 0.5;\n"
+    "    float v = texture(texture_v, TexCoord).r - 0.5;\n"
+    "    float r = y + 1.402 * v;\n"
+    "    float g = y - 0.344136 * u - 0.714136 * v;\n"
+    "    float b = y + 1.772 * u;\n"
+    "    FragColor = vec4(r, g, b, 1.0);\n"
+    "}\n";
+
+static GLuint g_quad_shader = 0;
+static GLuint g_yuv_shader = 0;
+static GLuint g_quad_vao = 0;
+static GLuint g_quad_vbo = 0;
+
+static void gl_init_quad_renderer(void) {
+    if (g_quad_shader != 0) return;
+
+    g_quad_shader = gl_create_program(gl_quad_vert_src, gl_quad_frag_src);
+    g_yuv_shader = gl_create_program(gl_quad_vert_src, gl_yuv_frag_src);
+
+    glGenVertexArrays(1, &g_quad_vao);
+    glGenBuffers(1, &g_quad_vbo);
+
+    glBindVertexArray(g_quad_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
+    glBufferData(GL_ARRAY_BUFFER, 16 * sizeof(float), NULL, GL_DYNAMIC_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)0);
+
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+}
+
+void gl_render_texture(GLuint texture, int x, int y, int w, int h, int screen_w, int screen_h) {
+    if (g_quad_shader == 0) gl_init_quad_renderer();
+
+    glUseProgram(g_quad_shader);
+    glUniform1i(glGetUniformLocation(g_quad_shader, "texture1"), 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glBindVertexArray(g_quad_vao);
+
+    float norm_x = (2.0f * x / screen_w) - 1.0f;
+    float norm_y = 1.0f - (2.0f * y / screen_h);
+    float norm_w = (2.0f * w / screen_w);
+    float norm_h = (2.0f * h / screen_h);
+
+    float quad_vertices[] = {
+        norm_x,           norm_y,           0.0f, 0.0f,
+        norm_x,           norm_y - norm_h,  0.0f, 1.0f,
+        norm_x + norm_w,  norm_y,           1.0f, 0.0f,
+        norm_x + norm_w,  norm_y - norm_h,  1.0f, 1.0f
+    };
+
+    glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad_vertices), quad_vertices);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void gl_render_yuv_texture(YUVTextures yuv, int x, int y, int w, int h, int screen_w, int screen_h) {
+    if (g_yuv_shader == 0) gl_init_quad_renderer();
+
+    glUseProgram(g_yuv_shader);
+    glUniform1i(glGetUniformLocation(g_yuv_shader, "texture_y"), 0);
+    glUniform1i(glGetUniformLocation(g_yuv_shader, "texture_u"), 1);
+    glUniform1i(glGetUniformLocation(g_yuv_shader, "texture_v"), 2);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, yuv.y);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, yuv.u);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, yuv.v);
+
+    glBindVertexArray(g_quad_vao);
+
+    float norm_x = (2.0f * x / screen_w) - 1.0f;
+    float norm_y = 1.0f - (2.0f * y / screen_h);
+    float norm_w = (2.0f * w / screen_w);
+    float norm_h = (2.0f * h / screen_h);
+
+    float quad_vertices[] = {
+        norm_x,           norm_y,           0.0f, 0.0f,
+        norm_x,           norm_y - norm_h,  0.0f, 1.0f,
+        norm_x + norm_w,  norm_y,           1.0f, 0.0f,
+        norm_x + norm_w,  norm_y - norm_h,  1.0f, 1.0f
+    };
+
+    glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad_vertices), quad_vertices);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glActiveTexture(GL_TEXTURE0);
+}
+
+static const char* gl_color_vert_src = 
+    "#version 330 core\n"
+    "layout (location = 0) in vec2 position;\n"
+    "uniform vec4 color;\n"
+    "out vec4 frag_color;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(position, 0.0, 1.0);\n"
+    "    frag_color = color;\n"
+    "}\n";
+
+static const char* gl_color_frag_src = 
+    "#version 330 core\n"
+    "in vec4 frag_color;\n"
+    "out vec4 FragColor;\n"
+    "void main() {\n"
+    "    FragColor = frag_color;\n"
+    "}\n";
+
+static GLuint g_color_shader = 0;
+static GLuint g_color_vao = 0;
+static GLuint g_color_vbo = 0;
+
+static const char* s_ag_vert_src =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "layout(location = 1) in vec4 a_color;\n"
+    "out vec4 v_color;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+    "    v_color = a_color;\n"
+    "}\n";
+
+static const char* s_ag_frag_src =
+    "#version 330 core\n"
+    "in  vec4 v_color;\n"
+    "out vec4 FragColor;\n"
+    "void main() { FragColor = v_color; }\n";
+
+static GLuint s_ag_prog  = 0;
+static GLuint s_ag_vao   = 0;
+static GLuint s_ag_vbo   = 0;
+static GLuint s_ag_ebo   = 0;
+
+#define AG_VERTEX_FLOATS 6
+#define AG_MAX_VERTS  ((AMBIENT_ZONES + 1) * (AMBIENT_FADE_ROWS + 1))
+#define AG_MAX_INDICES (AMBIENT_ZONES * AMBIENT_FADE_ROWS * 6)
+
+static float   s_ag_verts  [AG_MAX_VERTS   * AG_VERTEX_FLOATS];
+static GLuint  s_ag_indices [AG_MAX_INDICES];
+
+static void ag_ensure_gl(void) {
+    if (s_ag_prog) return;
+
+    s_ag_prog = gl_create_program(s_ag_vert_src, s_ag_frag_src);
+
+    glGenVertexArrays(1, &s_ag_vao);
+    glGenBuffers(1, &s_ag_vbo);
+    glGenBuffers(1, &s_ag_ebo);
+
+    glBindVertexArray(s_ag_vao);
+
+    glBindBuffer(GL_ARRAY_BUFFER, s_ag_vbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 AG_MAX_VERTS * AG_VERTEX_FLOATS * sizeof(float),
+                 NULL, GL_STREAM_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE,
+                          AG_VERTEX_FLOATS * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE,
+                          AG_VERTEX_FLOATS * sizeof(float),
+                          (void*)(2 * sizeof(float)));
+
+    int idx = 0;
+    for (int zv = 0; zv < AMBIENT_ZONES; zv++) {
+        for (int fv = 0; fv < AMBIENT_FADE_ROWS; fv++) {
+            GLuint a = (GLuint)(zv       * (AMBIENT_FADE_ROWS + 1) + fv);
+            GLuint b = (GLuint)((zv + 1) * (AMBIENT_FADE_ROWS + 1) + fv);
+            GLuint c = (GLuint)(zv       * (AMBIENT_FADE_ROWS + 1) + fv + 1);
+            GLuint d = (GLuint)((zv + 1) * (AMBIENT_FADE_ROWS + 1) + fv + 1);
+            s_ag_indices[idx++] = a;
+            s_ag_indices[idx++] = b;
+            s_ag_indices[idx++] = d;
+            s_ag_indices[idx++] = a;
+            s_ag_indices[idx++] = d;
+            s_ag_indices[idx++] = c;
+        }
+    }
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_ag_ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                 AG_MAX_INDICES * sizeof(GLuint),
+                 s_ag_indices, GL_STATIC_DRAW);
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+}
+
+static inline void ag_set_v(int vi, float x, float y,
+                              float r, float g, float b, float a) {
+    int base = vi * AG_VERTEX_FLOATS;
+    s_ag_verts[base + 0] = x;
+    s_ag_verts[base + 1] = y;
+    s_ag_verts[base + 2] = r;
+    s_ag_verts[base + 3] = g;
+    s_ag_verts[base + 4] = b;
+    s_ag_verts[base + 5] = a;
+}
+
+static void ag_flush(void) {
+    glBindBuffer(GL_ARRAY_BUFFER, s_ag_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0,
+                    AG_MAX_VERTS * AG_VERTEX_FLOATS * sizeof(float),
+                    s_ag_verts);
+    glDrawElements(GL_TRIANGLES, AG_MAX_INDICES, GL_UNSIGNED_INT, 0);
+}
+
+static inline float ag_nx(float px, float win_w) {
+    return 2.0f * px / win_w - 1.0f;
+}
+static inline float ag_ny(float py, float win_h) {
+    return 1.0f - 2.0f * py / win_h;
+}
+
+static void gl_init_color_renderer(void) {
+    if (g_color_shader != 0) return;
+
+    g_color_shader = gl_create_program(gl_color_vert_src, gl_color_frag_src);
+
+    glGenVertexArrays(1, &g_color_vao);
+    glGenBuffers(1, &g_color_vbo);
+
+    glBindVertexArray(g_color_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, g_color_vbo);
+    glBufferData(GL_ARRAY_BUFFER, 8 * sizeof(float), NULL, GL_DYNAMIC_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+}
+
+static void gl_draw_rect(int x, int y, int w, int h, int screen_w, int screen_h, 
+                         uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (g_color_shader == 0) gl_init_color_renderer();
+
+    glUseProgram(g_color_shader);
+    glBindVertexArray(g_color_vao);
+
+    float norm_x = (2.0f * x / screen_w) - 1.0f;
+    float norm_y = 1.0f - (2.0f * y / screen_h);
+    float norm_w = (2.0f * w / screen_w);
+    float norm_h = (2.0f * h / screen_h);
+
+    float vertices[] = {
+        norm_x,           norm_y,
+        norm_x,           norm_y - norm_h,
+        norm_x + norm_w,  norm_y,
+        norm_x + norm_w,  norm_y - norm_h
+    };
+
+    float color[4] = {
+        r / 255.0f,
+        g / 255.0f,
+        b / 255.0f,
+        a / 255.0f
+    };
+
+    glBindBuffer(GL_ARRAY_BUFFER, g_color_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+
+    GLint color_loc = glGetUniformLocation(g_color_shader, "color");
+    glUniform4fv(color_loc, 1, color);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+VideoRenderer* vr_create(SDL_Window* window, SDL_GLContext gl_context) {
     avformat_network_init();
 
     VideoRenderer* vr = (VideoRenderer*)malloc(sizeof(VideoRenderer));
     memset(vr, 0, sizeof(VideoRenderer));
     vr->window = window;
-    vr->renderer = renderer;
+    vr->gl_context = gl_context;
     vr->playback_speed = 1.0;
     vr->current_time = 0.0;
     vr->audio_volume = 1.0f;
@@ -886,6 +1368,13 @@ VideoRenderer* vr_create(SDL_Window* window, SDL_Renderer* renderer) {
     vr->zoom_percent = 100;
     vr->desired_win_w = 0;
     vr->desired_win_h = 0;
+
+    vr->overlay_shader_program = 0;
+    vr->overlay_shader = NULL;
+    vr->overlay_shader_apply_to_subs = 1;
+    vr->overlay_shader_include_letterbox = 1;
+    vr->overlay_framebuffer = 0;
+    vr->overlay_texture = 0;
 
     vr->audio_queue_target_sec = 0.50;
     vr->avsync_delay_cap_ms = 33;
@@ -1221,17 +1710,29 @@ int vr_load(VideoRenderer* vr, const char* filename, const char* hw_opt) {
             vr->width = vr->video_ctx->width;
             vr->height = vr->video_ctx->height;
 
-            vr->texture = SDL_CreateTexture(vr->renderer,
-                SDL_PIXELFORMAT_YV12, SDL_TEXTUREACCESS_STREAMING,
-                vr->width, vr->height);
-            if (!vr->texture) {
-                nob_log(NOB_ERROR, "Failed to create video texture: %s", SDL_GetError());
-                avcodec_free_context(&vr->video_ctx);
-                vr->video_ctx = NULL;
-                continue;
-            }
-            
-            SDL_SetTextureScaleMode(vr->texture, SDL_ScaleModeLinear);
+            glGenTextures(1, &vr->yuv_textures.y);
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.y);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, vr->width, vr->height, 0,
+                         GL_RED, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            glGenTextures(1, &vr->yuv_textures.u);
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.u);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, vr->width / 2, vr->height / 2, 0,
+                         GL_RED, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            glGenTextures(1, &vr->yuv_textures.v);
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.v);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, vr->width / 2, vr->height / 2, 0,
+                         GL_RED, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D, 0);
 
             vr->sws_ctx = sws_getContext(
                 vr->width, vr->height, vr->video_ctx->pix_fmt,
@@ -1245,8 +1746,12 @@ int vr_load(VideoRenderer* vr, const char* filename, const char* hw_opt) {
                 nob_log(NOB_ERROR, "Failed to allocate video frame buffers");
                 if (vr->frame) av_frame_free(&vr->frame);
                 if (vr->yuv_frame) av_frame_free(&vr->yuv_frame);
-                SDL_DestroyTexture(vr->texture);
-                vr->texture = NULL;
+                glDeleteTextures(1, &vr->yuv_textures.y);
+                glDeleteTextures(1, &vr->yuv_textures.u);
+                glDeleteTextures(1, &vr->yuv_textures.v);
+                vr->yuv_textures.y = 0;
+                vr->yuv_textures.u = 0;
+                vr->yuv_textures.v = 0;
                 avcodec_free_context(&vr->video_ctx);
                 vr->video_ctx = NULL;
                 continue;
@@ -1257,8 +1762,12 @@ int vr_load(VideoRenderer* vr, const char* filename, const char* hw_opt) {
                 nob_log(NOB_ERROR, "Failed to allocate YUV conversion buffer (%dx%d)", vr->width, vr->height);
                 av_frame_free(&vr->frame);
                 av_frame_free(&vr->yuv_frame);
-                SDL_DestroyTexture(vr->texture);
-                vr->texture = NULL;
+                glDeleteTextures(1, &vr->yuv_textures.y);
+                glDeleteTextures(1, &vr->yuv_textures.u);
+                glDeleteTextures(1, &vr->yuv_textures.v);
+                vr->yuv_textures.y = 0;
+                vr->yuv_textures.u = 0;
+                vr->yuv_textures.v = 0;
                 avcodec_free_context(&vr->video_ctx);
                 vr->video_ctx = NULL;
                 continue;
@@ -1270,8 +1779,12 @@ int vr_load(VideoRenderer* vr, const char* filename, const char* hw_opt) {
                 vr->yuv_buffer = NULL;
                 av_frame_free(&vr->frame);
                 av_frame_free(&vr->yuv_frame);
-                SDL_DestroyTexture(vr->texture);
-                vr->texture = NULL;
+                glDeleteTextures(1, &vr->yuv_textures.y);
+                glDeleteTextures(1, &vr->yuv_textures.u);
+                glDeleteTextures(1, &vr->yuv_textures.v);
+                vr->yuv_textures.y = 0;
+                vr->yuv_textures.u = 0;
+                vr->yuv_textures.v = 0;
                 avcodec_free_context(&vr->video_ctx);
                 vr->video_ctx = NULL;
                 continue;
@@ -1847,10 +2360,20 @@ int vr_render_frame(VideoRenderer* vr) {
             }
             if (tmp_sw) av_frame_free(&tmp_sw);
 
-            SDL_UpdateYUVTexture(vr->texture, NULL,
-                vr->yuv_frame->data[0], vr->yuv_frame->linesize[0],
-                vr->yuv_frame->data[1], vr->yuv_frame->linesize[1],
-                vr->yuv_frame->data[2], vr->yuv_frame->linesize[2]);
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.y);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vr->width, vr->height,
+                            GL_RED, GL_UNSIGNED_BYTE, vr->yuv_frame->data[0]);
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.u);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vr->width / 2, vr->height / 2,
+                            GL_RED, GL_UNSIGNED_BYTE, vr->yuv_frame->data[1]);
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            glBindTexture(GL_TEXTURE_2D, vr->yuv_textures.v);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vr->width / 2, vr->height / 2,
+                            GL_RED, GL_UNSIGNED_BYTE, vr->yuv_frame->data[2]);
+            glBindTexture(GL_TEXTURE_2D, 0);
 
             if (vr->ambient_glow) vr_sample_ambient_colors(vr);
 
@@ -1894,12 +2417,12 @@ int vr_render_frame(VideoRenderer* vr) {
     return 0;
 }
 
-SDL_Texture* vr_get_texture(VideoRenderer* vr) {
-    return (vr && vr->video_ready) ? vr->texture : NULL;
+YUVTextures vr_get_texture(VideoRenderer* vr) {
+    return (vr && vr->video_ready) ? vr->yuv_textures : (YUVTextures){0, 0, 0};
 }
 
-SDL_Texture* vr_get_subtitle_texture(VideoRenderer* vr) {
-    return vr ? vr->subtitle_texture : NULL;
+GLuint vr_get_subtitle_texture(VideoRenderer* vr) {
+    return vr ? vr->subtitle_texture : 0;
 }
 
 double vr_get_video_time(VideoRenderer* vr) {
@@ -1934,11 +2457,13 @@ int vr_render_subtitles(VideoRenderer* vr, double seconds) {
     if (!img) return 0;
 
     if (!vr->subtitle_texture) {
-        vr->subtitle_texture = SDL_CreateTexture(vr->renderer,
-            SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
-            vr->width, vr->height);
-        SDL_SetTextureBlendMode(vr->subtitle_texture, SDL_BLENDMODE_BLEND);
-        SDL_SetTextureScaleMode(vr->subtitle_texture, SDL_ScaleModeLinear);
+        glGenTextures(1, &vr->subtitle_texture);
+        glBindTexture(GL_TEXTURE_2D, vr->subtitle_texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, vr->width, vr->height, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glBindTexture(GL_TEXTURE_2D, 0);
         vr->subtitle_texture_valid = 0;
     }
 
@@ -1947,8 +2472,21 @@ int vr_render_subtitles(VideoRenderer* vr, double seconds) {
     }
 
     void* pixels = NULL;
-    int pitch = 0;
-    if (SDL_LockTexture(vr->subtitle_texture, NULL, &pixels, &pitch) != 0) return 0;
+    int pitch = vr->width * 4;
+    
+    static uint8_t* subtitle_buffer = NULL;
+    static int subtitle_buffer_size = 0;
+    int needed_size = pitch * vr->height;
+    
+    if (subtitle_buffer_size < needed_size) {
+        free(subtitle_buffer);
+        subtitle_buffer = (uint8_t*)malloc(needed_size);
+        subtitle_buffer_size = needed_size;
+    }
+    
+    if (!subtitle_buffer) return 0;
+    pixels = subtitle_buffer;
+    
     memset(pixels, 0, (size_t)pitch * vr->height);
 
     for (ASS_Image* p = img; p; p = p->next) {
@@ -1997,7 +2535,11 @@ int vr_render_subtitles(VideoRenderer* vr, double seconds) {
         }
     }
 
-    SDL_UnlockTexture(vr->subtitle_texture);
+    glBindTexture(GL_TEXTURE_2D, vr->subtitle_texture);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vr->width, vr->height,
+                    GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    
     vr->subtitle_texture_valid = 1;
     return 1;
 }
@@ -2259,6 +2801,127 @@ int vr_get_zoom(VideoRenderer* vr) {
     return vr ? vr->zoom_percent : 100;
 }
 
+void vr_load_overlay_shader(VideoRenderer* vr, Shader* shader) {
+    if (!vr) return;
+    
+    if (vr->overlay_shader_program != 0) {
+        glDeleteProgram(vr->overlay_shader_program);
+        vr->overlay_shader_program = 0;
+    }
+    
+    vr->overlay_shader = shader;
+    
+    if (shader && shader->vert_src && shader->frag_src) {
+        vr->overlay_shader_program = gl_create_program(shader->vert_src, shader->frag_src);
+    }
+
+    if (shader)
+        nob_log(NOB_INFO, "Overlay shader '%s' loaded", shader->shader_name);
+    else
+        nob_log(NOB_INFO, "Overlay shader unloaded");
+}
+
+void vr_capture_framebuffer_for_overlay(VideoRenderer* vr, int x, int y, int w, int h) {
+    if (!vr) return;
+    
+    if (vr->overlay_texture == 0) {
+        glGenTextures(1, &vr->overlay_texture);
+    }
+    
+    glBindTexture(GL_TEXTURE_2D, vr->overlay_texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, x, y, w, h, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void vr_render_overlay_shader(VideoRenderer* vr, int x, int y, int w, int h, int screen_w, int screen_h) {
+    if (!vr || vr->overlay_shader_program == 0) return;
+    
+    if (g_quad_vao == 0) gl_init_quad_renderer();
+    
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    
+    glUseProgram(vr->overlay_shader_program);
+    
+    static Uint32 frame_count = 0;
+    frame_count++;
+    
+    glUniform2f(glGetUniformLocation(vr->overlay_shader_program, "u_src_size"), 
+                (float)w, (float)h);
+    glUniform2f(glGetUniformLocation(vr->overlay_shader_program, "u_dst_size"), 
+                (float)screen_w, (float)screen_h);
+    glUniform1ui(glGetUniformLocation(vr->overlay_shader_program, "u_frame"), 
+                frame_count);
+    
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, vr->overlay_texture);
+    glUniform1i(glGetUniformLocation(vr->overlay_shader_program, "u_source"), 0);
+    
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, vr->overlay_texture);
+    glUniform1i(glGetUniformLocation(vr->overlay_shader_program, "u_buf1"), 1);
+    
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, vr->overlay_texture);
+    glUniform1i(glGetUniformLocation(vr->overlay_shader_program, "u_buf2"), 2);
+    
+    float matrix[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+    glUniformMatrix4fv(glGetUniformLocation(vr->overlay_shader_program, "u_mvp"), 1, GL_FALSE, matrix);
+    
+    glBindVertexArray(g_quad_vao);
+    
+    float norm_x = (2.0f * x / screen_w) - 1.0f;
+    float norm_y = 1.0f - (2.0f * y / screen_h);
+    float norm_w = (2.0f * w / screen_w);
+    float norm_h = (2.0f * h / screen_h);
+    
+    float quad_vertices[] = {
+        norm_x,           norm_y,           0.0f, 1.0f,
+        norm_x,           norm_y - norm_h,  0.0f, 0.0f,
+        norm_x + norm_w,  norm_y,           1.0f, 1.0f,
+        norm_x + norm_w,  norm_y - norm_h,  1.0f, 0.0f
+    };
+    
+    glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(quad_vertices), quad_vertices);
+    
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+void vr_set_overlay_shader_apply_to_subs(VideoRenderer* vr, bool apply) {
+    if (!vr) return;
+    vr->overlay_shader_apply_to_subs = apply;
+}
+
+bool vr_get_overlay_shader_apply_to_subs(VideoRenderer* vr) {
+    return vr ? vr->overlay_shader_apply_to_subs : false;
+}
+
+void vr_set_overlay_shader_include_letterbox(VideoRenderer* vr, bool include) {
+    if (!vr) return;
+    vr->overlay_shader_include_letterbox = include;
+}
+
+bool vr_get_overlay_shader_include_letterbox(VideoRenderer* vr) {
+    return vr ? vr->overlay_shader_include_letterbox : false;
+}
+
+GLuint vr_get_overlay_shader_program(VideoRenderer* vr) {
+    return vr ? vr->overlay_shader_program : 0;
+}
+
+Shader* vr_get_overlay_shader(VideoRenderer* vr) {
+    return vr ? vr->overlay_shader : NULL;
+}
+
 float vr_get_volume(VideoRenderer* vr) {
     return vr ? vr->audio_volume : 1.0f;
 }
@@ -2413,8 +3076,8 @@ void vr_select_subtitle_track(VideoRenderer* vr, int idx) {
         vr->ass_track = NULL;
     }
     if (vr->subtitle_texture) {
-        SDL_DestroyTexture(vr->subtitle_texture);
-        vr->subtitle_texture = NULL;
+        glDeleteTextures(1, &vr->subtitle_texture);
+        vr->subtitle_texture = 0;
         vr->subtitle_texture_valid = 0;
     }
 

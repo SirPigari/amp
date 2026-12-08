@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.9.9
+
+- Moved from `SDL_Renderer` to [OpenGL](https://www.opengl.org/)
+- Removed Marker tool from drawing because i didnt like it
+- Added `DEBUG_THEME` define (default 0/false)
+- Added [glad](./thirdparty/glad/glad.h)
+- Added <kbd>Ctrl+Shift+Plus</kbd> and <kbd>Ctrl+Shift+Minus</kbd> to zoom in/out by 1%
+- Fixed few bugs with HMENU and with playing files that arent 1080p
+
 ## 1.9.8
 
 - Made AV-Sync parameters (audio queue target, AV-sync delay cap, and FPS cap) to be derived from device parameters not hardcoded

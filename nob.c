@@ -161,7 +161,7 @@ static void write_readme(const char* out_dir) {
 "====================================\n"
 "\n"
 "     1. Locate \"amp.exe\" in this folder\n"
-"     2. Open (double click) the amp.exe, if it opens a security prompt, allow it\n"
+"     2. Open (double click) the amp.exe, if it opens a security prompt, allow it (it may take some time to start, due to windows defender)\n"
 "     3. The first time you run it, it creates a file association for .mp4 and .mkv files,\n"
 "        and creates an 'amp_save.dat' file in this folder.\n"
 "        If you want to open any file with amp, right click the file, choose 'Open with', and select 'amp'\n"

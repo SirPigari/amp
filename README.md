@@ -31,3 +31,4 @@ amp is a simple media player built using C and SDL2.
 - [Iosevka Font](https://github.com/be5invis/Iosevka)
 - [MPV](https://mpv.io/)
 - [Parse Color](https://gist.github.com/SirPigari/e6d1bb72e9a203c9c1048aa35e5db8d2)
+- [Glad generator](https://glad.dav1d.de/)

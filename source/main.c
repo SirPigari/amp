@@ -25,6 +25,7 @@
 #include "../thirdparty/SDL2/SDL_ttf.h"
 #include "../thirdparty/nob.h"
 #include "../thirdparty/tinyfd.c"
+#include "../thirdparty/glad/src/glad.c"
 #include "../thirdparty/stb_image_write.h"
 #include "../thirdparty/parse_color.h"
 #include <stdio.h>
@@ -41,8 +42,8 @@
 
 #include "config.h"
 #include "theme.c"
-#include "text.c"
 #include "renderer.c"
+#include "text.c"
 #include "../thirdparty/ascii.h"
 
 #if SAVE_FILE
@@ -69,6 +70,9 @@ float flash_alpha = 0.0f;
 static char hw_option[32] = "auto";
 static FILE* log_file = NULL;
 static bool force_playback = false;
+
+static int g_screen_w = 1920;
+static int g_screen_h = 1080;
 
 static char   cached_right_time[32]  = "";
 static int    cached_right_time_w    = 0;
@@ -423,67 +427,75 @@ static void blackout_sync_windows(SDL_Window* main_win,
     }
 }
 
-static void draw_ambient_glow(SDL_Renderer* ren, SDL_Rect video_dst, int win_w, int win_h,
-                              SDL_Color top[AMBIENT_ZONES], SDL_Color bottom[AMBIENT_ZONES],
-                              SDL_Color left[AMBIENT_ZONES], SDL_Color right[AMBIENT_ZONES]) {
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-
-    SDL_Vertex verts[(AMBIENT_ZONES+1) * (AMBIENT_FADE_ROWS+1)];
-    int        indices[AMBIENT_ZONES * AMBIENT_FADE_ROWS * 6];
-
-    {
-        int i = 0;
-        for (int zv = 0; zv < AMBIENT_ZONES; zv++) {
-            for (int fv = 0; fv < AMBIENT_FADE_ROWS; fv++) {
-                int a = zv * (AMBIENT_FADE_ROWS+1) + fv;
-                int b = (zv+1) * (AMBIENT_FADE_ROWS+1) + fv;
-                int c = zv * (AMBIENT_FADE_ROWS+1) + fv + 1;
-                int d = (zv+1) * (AMBIENT_FADE_ROWS+1) + fv + 1;
-                indices[i++]=a; indices[i++]=b; indices[i++]=d;
-                indices[i++]=a; indices[i++]=d; indices[i++]=c;
-            }
-        }
-    }
-
-#define ZONE_GLOW(arr, p, vr, vg, vb, va_scale) do { \
+#define ZONE_GLOW(arr, p, out_r, out_g, out_b, out_ascale) do { \
     float _f = (p) * (float)AMBIENT_ZONES - 0.5f; \
     if (_f < 0.0f) _f = 0.0f; \
-    if (_f > (float)(AMBIENT_ZONES-1)) _f = (float)(AMBIENT_ZONES-1); \
-    int _zi = (int)_f; float _zf = _f - (float)_zi; \
-    int _zi2 = (_zi+1 < AMBIENT_ZONES) ? _zi+1 : _zi; \
-    float _sr = (float)(arr)[_zi].r + _zf*((float)(arr)[_zi2].r-(float)(arr)[_zi].r); \
-    float _sg = (float)(arr)[_zi].g + _zf*((float)(arr)[_zi2].g-(float)(arr)[_zi].g); \
-    float _sb = (float)(arr)[_zi].b + _zf*((float)(arr)[_zi2].b-(float)(arr)[_zi].b); \
+    if (_f > (float)(AMBIENT_ZONES - 1)) _f = (float)(AMBIENT_ZONES - 1); \
+    int   _zi  = (int)_f; \
+    float _zf  = _f - (float)_zi; \
+    int   _zi2 = (_zi + 1 < AMBIENT_ZONES) ? _zi + 1 : _zi; \
+    float _sr = (float)(arr)[_zi].r + _zf * ((float)(arr)[_zi2].r - (float)(arr)[_zi].r); \
+    float _sg = (float)(arr)[_zi].g + _zf * ((float)(arr)[_zi2].g - (float)(arr)[_zi].g); \
+    float _sb = (float)(arr)[_zi].b + _zf * ((float)(arr)[_zi2].b - (float)(arr)[_zi].b); \
     float _er = _sr - (float)THEME_LETTERBOX_COLOR[0]; if (_er < 0) _er = 0; \
     float _eg = _sg - (float)THEME_LETTERBOX_COLOR[1]; if (_eg < 0) _eg = 0; \
     float _eb = _sb - (float)THEME_LETTERBOX_COLOR[2]; if (_eb < 0) _eb = 0; \
-    (vr) = (Uint8)(THEME_LETTERBOX_COLOR[0] + _er); \
-    (vg) = (Uint8)(THEME_LETTERBOX_COLOR[1] + _eg); \
-    (vb) = (Uint8)(THEME_LETTERBOX_COLOR[2] + _eb); \
+    (out_r) = ((float)THEME_LETTERBOX_COLOR[0] + _er) / 255.0f; \
+    (out_g) = ((float)THEME_LETTERBOX_COLOR[1] + _eg) / 255.0f; \
+    (out_b) = ((float)THEME_LETTERBOX_COLOR[2] + _eb) / 255.0f; \
     float _raw = (0.299f * _er + 0.587f * _eg + 0.114f * _eb) / 255.0f; \
-    (va_scale) = _raw * _raw; \
-} while(0)
+    (out_ascale) = _raw * _raw; \
+} while (0)
+
+static inline float ag_alpha(float ascale, float t) {
+    float a = ascale * t * t
+              * (float)THEME_AMBIENT_GLOW_ASCALE
+              * (float)THEME_AMBIENT_GLOW_ALPHA / 255.0f;
+    if (a > (float)THEME_AMBIENT_GLOW_AMAX) a = (float)THEME_AMBIENT_GLOW_AMAX;
+    return a / 255.0f;
+}
+
+static void draw_ambient_glow(VideoRenderer* vr, SDL_Rect video_dst, int win_w, int win_h,
+                              SDL_Color top[AMBIENT_ZONES], SDL_Color bottom[AMBIENT_ZONES],
+                              SDL_Color left[AMBIENT_ZONES], SDL_Color right[AMBIENT_ZONES])
+{
+    (void)vr;
+    ag_ensure_gl();
+
+    GLboolean prev_blend_enabled = glIsEnabled(GL_BLEND);
+    GLint prev_blend_src_rgb, prev_blend_dst_rgb;
+    GLint prev_blend_src_a,   prev_blend_dst_a;
+    glGetIntegerv(GL_BLEND_SRC_RGB,   &prev_blend_src_rgb);
+    glGetIntegerv(GL_BLEND_DST_RGB,   &prev_blend_dst_rgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev_blend_src_a);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &prev_blend_dst_a);
+    GLint prev_program;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
+    GLint prev_vao;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(s_ag_prog);
+    glBindVertexArray(s_ag_vao);
 
     int top_h = video_dst.y;
     if (top_h > 0) {
         for (int zv = 0; zv <= AMBIENT_ZONES; zv++) {
             float p = (float)zv / (float)AMBIENT_ZONES;
-            Uint8 r, g, b; float ascale;
+            float r, g, b, ascale;
             ZONE_GLOW(top, p, r, g, b, ascale);
-            float x = (float)video_dst.x + p * (float)video_dst.w;
+            float px = (float)video_dst.x + p * (float)video_dst.w;
+            float nx = ag_nx(px, (float)win_w);
             for (int fv = 0; fv <= AMBIENT_FADE_ROWS; fv++) {
-                float t = (float)fv / (float)AMBIENT_FADE_ROWS;
-                SDL_Vertex* v = &verts[zv*(AMBIENT_FADE_ROWS+1)+fv];
-                v->position.x = x; v->position.y = t * (float)top_h;
-                v->color.r = r; v->color.g = g; v->color.b = b;
-                float a = (Uint8)(ascale * t * t * THEME_AMBIENT_GLOW_ASCALE * (float)THEME_AMBIENT_GLOW_ALPHA / 255.0f);
-                if (a > THEME_AMBIENT_GLOW_AMAX) a = THEME_AMBIENT_GLOW_AMAX;
-                v->color.a = (Uint8)a;
-                v->tex_coord.x = 0; v->tex_coord.y = 0;
+                float t  = (float)fv / (float)AMBIENT_FADE_ROWS;
+                float py = t * (float)top_h;
+                ag_set_v(zv * (AMBIENT_FADE_ROWS + 1) + fv,
+                         nx, ag_ny(py, (float)win_h),
+                         r, g, b, ag_alpha(ascale, t));
             }
         }
-        SDL_RenderGeometry(ren, NULL, verts, (AMBIENT_ZONES+1)*(AMBIENT_FADE_ROWS+1),
-                           indices, AMBIENT_ZONES*AMBIENT_FADE_ROWS*6);
+        ag_flush();
     }
 
     int bot_y = video_dst.y + video_dst.h;
@@ -491,45 +503,38 @@ static void draw_ambient_glow(SDL_Renderer* ren, SDL_Rect video_dst, int win_w, 
     if (bot_h > 0) {
         for (int zv = 0; zv <= AMBIENT_ZONES; zv++) {
             float p = (float)zv / (float)AMBIENT_ZONES;
-            Uint8 r, g, b; float ascale;
+            float r, g, b, ascale;
             ZONE_GLOW(bottom, p, r, g, b, ascale);
-            float x = (float)video_dst.x + p * (float)video_dst.w;
+            float px = (float)video_dst.x + p * (float)video_dst.w;
+            float nx = ag_nx(px, (float)win_w);
             for (int fv = 0; fv <= AMBIENT_FADE_ROWS; fv++) {
-                float t = 1.0f - (float)fv / (float)AMBIENT_FADE_ROWS;
-                SDL_Vertex* v = &verts[zv*(AMBIENT_FADE_ROWS+1)+fv];
-                v->position.x = x;
-                v->position.y = (float)bot_y + (float)fv*(float)bot_h/(float)AMBIENT_FADE_ROWS;
-                v->color.r = r; v->color.g = g; v->color.b = b;
-                float a = (Uint8)(ascale * t * t * THEME_AMBIENT_GLOW_ASCALE * (float)THEME_AMBIENT_GLOW_ALPHA / 255.0f);
-                if (a > THEME_AMBIENT_GLOW_AMAX) a = THEME_AMBIENT_GLOW_AMAX;
-                v->color.a = (Uint8)a;
-                v->tex_coord.x = 0; v->tex_coord.y = 0;
+                float t  = 1.0f - (float)fv / (float)AMBIENT_FADE_ROWS;
+                float py = (float)bot_y + (float)fv * (float)bot_h / (float)AMBIENT_FADE_ROWS;
+                ag_set_v(zv * (AMBIENT_FADE_ROWS + 1) + fv,
+                         nx, ag_ny(py, (float)win_h),
+                         r, g, b, ag_alpha(ascale, t));
             }
         }
-        SDL_RenderGeometry(ren, NULL, verts, (AMBIENT_ZONES+1)*(AMBIENT_FADE_ROWS+1),
-                           indices, AMBIENT_ZONES*AMBIENT_FADE_ROWS*6);
+        ag_flush();
     }
 
     int left_w = video_dst.x;
     if (left_w > 0) {
         for (int zv = 0; zv <= AMBIENT_ZONES; zv++) {
             float p = (float)zv / (float)AMBIENT_ZONES;
-            Uint8 r, g, b; float ascale;
+            float r, g, b, ascale;
             ZONE_GLOW(left, p, r, g, b, ascale);
-            float y = (float)video_dst.y + p * (float)video_dst.h;
+            float py = (float)video_dst.y + p * (float)video_dst.h;
+            float ny = ag_ny(py, (float)win_h);
             for (int fv = 0; fv <= AMBIENT_FADE_ROWS; fv++) {
-                float t = (float)fv / (float)AMBIENT_FADE_ROWS;
-                SDL_Vertex* v = &verts[zv*(AMBIENT_FADE_ROWS+1)+fv];
-                v->position.x = t * (float)left_w; v->position.y = y;
-                v->color.r = r; v->color.g = g; v->color.b = b;
-                float a = (Uint8)(ascale * t * t * THEME_AMBIENT_GLOW_ASCALE * (float)THEME_AMBIENT_GLOW_ALPHA / 255.0f);
-                if (a > THEME_AMBIENT_GLOW_AMAX) a = THEME_AMBIENT_GLOW_AMAX;
-                v->color.a = (Uint8)a;
-                v->tex_coord.x = 0; v->tex_coord.y = 0;
+                float t  = (float)fv / (float)AMBIENT_FADE_ROWS;
+                float px = t * (float)left_w;
+                ag_set_v(zv * (AMBIENT_FADE_ROWS + 1) + fv,
+                         ag_nx(px, (float)win_w), ny,
+                         r, g, b, ag_alpha(ascale, t));
             }
         }
-        SDL_RenderGeometry(ren, NULL, verts, (AMBIENT_ZONES+1)*(AMBIENT_FADE_ROWS+1),
-                           indices, AMBIENT_ZONES*AMBIENT_FADE_ROWS*6);
+        ag_flush();
     }
 
     int right_x = video_dst.x + video_dst.w;
@@ -537,27 +542,26 @@ static void draw_ambient_glow(SDL_Renderer* ren, SDL_Rect video_dst, int win_w, 
     if (right_w > 0) {
         for (int zv = 0; zv <= AMBIENT_ZONES; zv++) {
             float p = (float)zv / (float)AMBIENT_ZONES;
-            Uint8 r, g, b; float ascale;
+            float r, g, b, ascale;
             ZONE_GLOW(right, p, r, g, b, ascale);
-            float y = (float)video_dst.y + p * (float)video_dst.h;
+            float py = (float)video_dst.y + p * (float)video_dst.h;
+            float ny = ag_ny(py, (float)win_h);
             for (int fv = 0; fv <= AMBIENT_FADE_ROWS; fv++) {
-                float t = 1.0f - (float)fv / (float)AMBIENT_FADE_ROWS;
-                SDL_Vertex* v = &verts[zv*(AMBIENT_FADE_ROWS+1)+fv];
-                v->position.x = (float)right_x + (float)fv*(float)right_w/(float)AMBIENT_FADE_ROWS;
-                v->position.y = y;
-                v->color.r = r; v->color.g = g; v->color.b = b;
-                float a = (Uint8)(ascale * t * t * THEME_AMBIENT_GLOW_ASCALE * (float)THEME_AMBIENT_GLOW_ALPHA / 255.0f);
-                if (a > THEME_AMBIENT_GLOW_AMAX) a = THEME_AMBIENT_GLOW_AMAX;
-                v->color.a = (Uint8)a;
-                v->tex_coord.x = 0; v->tex_coord.y = 0;
+                float t  = 1.0f - (float)fv / (float)AMBIENT_FADE_ROWS;
+                float px = (float)right_x + (float)fv * (float)right_w / (float)AMBIENT_FADE_ROWS;
+                ag_set_v(zv * (AMBIENT_FADE_ROWS + 1) + fv,
+                         ag_nx(px, (float)win_w), ny,
+                         r, g, b, ag_alpha(ascale, t));
             }
         }
-        SDL_RenderGeometry(ren, NULL, verts, (AMBIENT_ZONES+1)*(AMBIENT_FADE_ROWS+1),
-                           indices, AMBIENT_ZONES*AMBIENT_FADE_ROWS*6);
+        ag_flush();
     }
 
-#undef ZONE_GLOW
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    glBindVertexArray((GLuint)prev_vao);
+    glUseProgram((GLuint)prev_program);
+    glBlendFuncSeparate((GLenum)prev_blend_src_rgb, (GLenum)prev_blend_dst_rgb,
+                        (GLenum)prev_blend_src_a,   (GLenum)prev_blend_dst_a);
+    if (!prev_blend_enabled) glDisable(GL_BLEND);
 }
 
 static float clampf(float v, float lo, float hi) {
@@ -648,9 +652,8 @@ static void abspath_temp_free(void) {
     _abspath_cap = 0;
 }
 
-static void draw_rect(SDL_Renderer* ren, SDL_Rect r, SDL_Color c) {
-    SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
-    SDL_RenderFillRect(ren, &r);
+static void draw_rect(SDL_Rect r, SDL_Color c, int screen_w, int screen_h) {
+    gl_draw_rect(r.x, r.y, r.w, r.h, screen_w, screen_h, c.r, c.g, c.b, c.a);
 }
 
 static void format_time(double seconds, char* out, size_t out_size) {
@@ -800,7 +803,6 @@ static SDL_Rect compute_video_dst_rect(int win_w, int win_h, int src_w, int src_
     float sx = (float)win_w / (float)eff_w;
     float sy = (float)win_h / (float)eff_h;
     float s = sx < sy ? sx : sy;
-    if (ar_x == 0 && ar_y == 0 && s > 1.0f) s = 1.0f;
     if (s <= 0.0f) return dst;
 
     dst.w = (int)(eff_w * s);
@@ -810,17 +812,16 @@ static SDL_Rect compute_video_dst_rect(int win_w, int win_h, int src_w, int src_
     return dst;
 }
 
-static void apply_window_size_for_video(SDL_Window* win, SDL_Texture* texture, int requested_w, int requested_h) {
-    if (!win || !texture) return;
+static void apply_window_size_for_video(SDL_Window* win, VideoRenderer* vr, int requested_w, int requested_h) {
+    if (!win || !vr) return;
 
     Uint32 window_flags = SDL_GetWindowFlags(win);
     if (window_flags & SDL_WINDOW_FULLSCREEN || window_flags & SDL_WINDOW_FULLSCREEN_DESKTOP || window_flags & SDL_WINDOW_MAXIMIZED) {
         return;
     }
 
-    int video_w = 0;
-    int video_h = 0;
-    SDL_QueryTexture(texture, NULL, NULL, &video_w, &video_h);
+    int video_w = vr->width;
+    int video_h = vr->height;
     if (video_w <= 0 || video_h <= 0) return;
 
     int target_w = requested_w > 0 ? requested_w : video_w;
@@ -1554,7 +1555,7 @@ static int get_adjacent_supported_media(const char* current_media_path, int dire
 static int load_media_file(
     VideoRenderer** vr,
     SDL_Window* win,
-    SDL_Renderer* ren,
+    SDL_GLContext gl_context,
     char** video_file,
     const char* path,
     float volume_percent,
@@ -1568,7 +1569,7 @@ static int load_media_file(
     int requested_window_h,
     const char* hw_option
 ) {
-    if (!vr || !win || !ren || !video_file || !path) return 0;
+    if (!vr || !win || !gl_context || !video_file || !path) return 0;
 
     char* abs_path = strdup(abspath_temp_safe(path));
     if (!abs_path) return 0;
@@ -1577,7 +1578,7 @@ static int load_media_file(
         return 0;
     }
 
-    if (!*vr) *vr = vr_create(win, ren);
+    if (!*vr) *vr = vr_create(win, gl_context);
     if (!*vr || !vr_load(*vr, abs_path, hw_option)) {
         free(abs_path);
         return 0;
@@ -1586,7 +1587,7 @@ static int load_media_file(
     apply_audio_feature_toggles(*vr, os_passthrough, night_mode, ambient_glow);
     vr_set_volume(*vr, volume_percent_to_gain(volume_percent));
     apply_subtitle_override(*vr, subtitle_color, subtitle_size, subtitle_margin);
-    apply_window_size_for_video(win, vr_get_texture(*vr), requested_window_w, requested_window_h);
+    apply_window_size_for_video(win, *vr, requested_window_w, requested_window_h);
     set_window_title_for_media(win, *vr, abs_path);
     add_recent_file(abs_path);
 
@@ -1702,7 +1703,7 @@ static int hist_apply_entry(
     const HistoryEntry* e, int apply_before,
     VideoRenderer** vr,
     SDL_Window* win,
-    SDL_Renderer* ren,
+    SDL_GLContext gl_context,
     char** video_file,
     int paused,
     float* volume_percent,
@@ -1725,7 +1726,7 @@ static int hist_apply_entry(
             double t = apply_before ? e->seek.before_time : e->seek.after_time;
             if (!path) return 0;
             if (!video_file || !*video_file || !path_equals(*video_file, path)) {
-                if (!load_media_file(vr, win, ren, video_file, path,
+                if (!load_media_file(vr, win, gl_context, video_file, path,
                         *volume_percent, subtitle_color, subtitle_size, subtitle_margin,
                     os_passthrough, night_mode, ambient_glow,
                         requested_window_w, requested_window_h, hw_option))
@@ -1776,7 +1777,7 @@ static int hist_apply_entry(
 
 static int hist_undo(
     HistoryEntry* history, int* cnt, int* pos,
-    VideoRenderer** vr, SDL_Window* win, SDL_Renderer* ren,
+    VideoRenderer** vr, SDL_Window* win, SDL_GLContext gl_context,
     char** video_file, int paused, float* volume_percent,
     uint32_t subtitle_color, int subtitle_size, int subtitle_margin,
     int req_w, int req_h, Bookmark* bookmarks, int* bookmark_count,
@@ -1785,7 +1786,7 @@ static int hist_undo(
 ) {
     (void)cnt;
     if (*pos < 0) return 0;
-    int ok = hist_apply_entry(&history[*pos], 1, vr, win, ren, video_file, paused,
+    int ok = hist_apply_entry(&history[*pos], 1, vr, win, gl_context, video_file, paused,
         volume_percent, subtitle_color, subtitle_size, subtitle_margin,
         req_w, req_h, os_passthrough, night_mode, ambient_glow, bookmarks, bookmark_count, save_state);
     if (ok) (*pos)--;
@@ -1794,7 +1795,7 @@ static int hist_undo(
 
 static int hist_redo(
     HistoryEntry* history, int* cnt, int* pos,
-    VideoRenderer** vr, SDL_Window* win, SDL_Renderer* ren,
+    VideoRenderer** vr, SDL_Window* win, SDL_GLContext gl_context,
     char** video_file, int paused, float* volume_percent,
     uint32_t subtitle_color, int subtitle_size, int subtitle_margin,
     int req_w, int req_h, Bookmark* bookmarks, int* bookmark_count,
@@ -1803,7 +1804,7 @@ static int hist_redo(
 ) {
     if (*pos + 1 >= *cnt) return 0;
     (*pos)++;
-    int ok = hist_apply_entry(&history[*pos], 0, vr, win, ren, video_file, paused,
+    int ok = hist_apply_entry(&history[*pos], 0, vr, win, gl_context, video_file, paused,
         volume_percent, subtitle_color, subtitle_size, subtitle_margin,
         req_w, req_h, os_passthrough, night_mode, ambient_glow, bookmarks, bookmark_count, save_state);
     if (!ok) (*pos)--;
@@ -1813,7 +1814,7 @@ static int hist_redo(
 static int navigate_media(
     VideoRenderer** vr,
     SDL_Window* win,
-    SDL_Renderer* ren,
+    SDL_GLContext gl_context,
     char** video_file,
     int direction,
     int paused,
@@ -1879,7 +1880,7 @@ static int navigate_media(
     #endif
 
     int ok = load_media_file(
-        vr, win, ren, video_file, target_path,
+        vr, win, gl_context, video_file, target_path,
         *volume_percent,
         subtitle_color,
         subtitle_size,
@@ -1909,7 +1910,7 @@ static int navigate_media(
         apply_save_state_to_vr(*vr, save_state, *video_file, volume_percent);
         vr_set_volume(*vr, volume_percent_to_gain(*volume_percent));
         if (*vr && (*vr)->desired_win_w > 0 && (*vr)->desired_win_h > 0) {
-            apply_window_size_for_video(win, vr_get_texture(*vr), (*vr)->desired_win_w, (*vr)->desired_win_h);
+            apply_window_size_for_video(win, *vr, (*vr)->desired_win_w, (*vr)->desired_win_h);
         }
         if (!has_saved_entry && *vr) {
             if (prev_audio_name[0]) {
@@ -1997,62 +1998,105 @@ static void run_playback_tick(VideoRenderer* vr, float playback_speed) {
 static WNDPROC g_prev_menu_wndproc = NULL;
 static VideoRenderer** g_menu_vr_ptr = NULL;
 static SDL_Window* g_menu_win = NULL;
-static SDL_Renderer* g_menu_ren = NULL;
+static SDL_GLContext g_menu_gl_context = NULL;
 static bool* g_menu_paused_ptr = NULL;
 static float* g_menu_playback_speed_ptr = NULL;
 static bool* g_menu_ambient_glow_ptr = NULL;
 static HMENU g_current_win_menu = NULL;
+static bool g_menu_is_active = false;
 
 static SDL_Rect apply_zoom_to_rect(SDL_Rect r, int win_w, int win_h, int zoom_percent);
 
 static void menu_pump_playback_tick(void) {
-    if (!g_menu_vr_ptr || !*g_menu_vr_ptr || !g_menu_win || !g_menu_ren || !g_menu_paused_ptr || !g_menu_playback_speed_ptr) return;
+    if (!g_menu_vr_ptr || !*g_menu_vr_ptr || !g_menu_win || !g_menu_playback_speed_ptr || !g_menu_gl_context) return;
+
+    SDL_GL_MakeCurrent(g_menu_win, g_menu_gl_context);
 
     VideoRenderer* vr = *g_menu_vr_ptr;
-    if (*g_menu_paused_ptr) return;
 
-    run_playback_tick(vr, *g_menu_playback_speed_ptr);
+    if (!g_menu_paused_ptr || !*g_menu_paused_ptr) run_playback_tick(vr, *g_menu_playback_speed_ptr);
 
-    SDL_SetRenderDrawColor(g_menu_ren, THEME_LETTERBOX_COLOR[0], THEME_LETTERBOX_COLOR[1], THEME_LETTERBOX_COLOR[2], 255);
-    SDL_RenderClear(g_menu_ren);
+    glClearColor(THEME_LETTERBOX_COLOR[0]/255.0f, THEME_LETTERBOX_COLOR[1]/255.0f, THEME_LETTERBOX_COLOR[2]/255.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
 
-    SDL_Texture* tex = vr_get_texture(vr);
+    YUVTextures yuv_tex = vr_get_texture(vr);
     int window_w = 0;
     int window_h = 0;
     SDL_GetWindowSize(g_menu_win, &window_w, &window_h);
     SDL_Rect video_dst = {0, 0, window_w, window_h};
-    if (tex) {
-        int src_w = 0;
-        int src_h = 0;
-        SDL_QueryTexture(tex, NULL, NULL, &src_w, &src_h);
-        video_dst = compute_video_dst_rect(window_w, window_h, src_w, src_h, vr->ar_x, vr->ar_y);
+    if (g_menu_paused_ptr && *g_menu_paused_ptr) {
+        SDL_Color pcol = { THEME_PAUSED_TEXT_COLOR[0], THEME_PAUSED_TEXT_COLOR[1], THEME_PAUSED_TEXT_COLOR[2], (Uint8)(255) };
+        draw_text_shadow(20, 20, "PAUSED", pcol, window_w, window_h);
+    }
+    if (yuv_tex.y) {
+        video_dst = compute_video_dst_rect(window_w, window_h, vr->width, vr->height, vr->ar_x, vr->ar_y);
         video_dst = apply_zoom_to_rect(video_dst, window_w, window_h, vr->zoom_percent);
         if (g_menu_ambient_glow_ptr && *g_menu_ambient_glow_ptr && vr_get_ambient_glow(vr)) {
-            SDL_Color ag_top[AMBIENT_ZONES], ag_bottom[AMBIENT_ZONES], ag_left[AMBIENT_ZONES], ag_right[AMBIENT_ZONES];
+            static SDL_Color ag_top[AMBIENT_ZONES], ag_bottom[AMBIENT_ZONES], ag_left[AMBIENT_ZONES], ag_right[AMBIENT_ZONES];
             vr_get_ambient_colors(vr, ag_top, ag_bottom, ag_left, ag_right);
-            draw_ambient_glow(g_menu_ren, video_dst, window_w, window_h, ag_top, ag_bottom, ag_left, ag_right);
+            draw_ambient_glow(vr, video_dst, window_w, window_h, ag_top, ag_bottom, ag_left, ag_right);
         }
-        SDL_RenderCopy(g_menu_ren, tex, NULL, &video_dst);
+        gl_render_yuv_texture(yuv_tex, video_dst.x, video_dst.y, video_dst.w, video_dst.h, window_w, window_h);
+        
+        if (!vr_get_overlay_shader_apply_to_subs(vr)) {
+            if (vr_get_overlay_shader_include_letterbox(vr)) {
+                vr_capture_framebuffer_for_overlay(vr, 0, 0, window_w, window_h);
+                vr_render_overlay_shader(vr, 0, 0, window_w, window_h, window_w, window_h);
+            } else {
+                vr_capture_framebuffer_for_overlay(vr, video_dst.x, window_h - video_dst.y - video_dst.h, video_dst.w, video_dst.h);
+                vr_render_overlay_shader(vr, video_dst.x, video_dst.y, video_dst.w, video_dst.h, window_w, window_h);
+            }
+        }
+        
         if (vr_render_subtitles(vr, vr_get_video_time(vr))) {
-            SDL_Texture* sub = vr_get_subtitle_texture(vr);
-            if (sub) SDL_RenderCopy(g_menu_ren, sub, NULL, &video_dst);
+            GLuint sub = vr_get_subtitle_texture(vr);
+            if (sub) gl_render_texture(sub, video_dst.x, video_dst.y, video_dst.w, video_dst.h, window_w, window_h);
+        }
+        if (vr_get_overlay_shader_apply_to_subs(vr)) {
+            if (vr_get_overlay_shader_include_letterbox(vr)) {
+                vr_capture_framebuffer_for_overlay(vr, 0, 0, window_w, window_h);
+                vr_render_overlay_shader(vr, 0, 0, window_w, window_h, window_w, window_h);
+            } else {
+                vr_capture_framebuffer_for_overlay(vr, video_dst.x, window_h - video_dst.y - video_dst.h, video_dst.w, video_dst.h);
+                vr_render_overlay_shader(vr, video_dst.x, video_dst.y, video_dst.w, video_dst.h, window_w, window_h);
+            }
         }
     }
 
-    SDL_RenderPresent(g_menu_ren);
+    SDL_GL_SwapWindow(g_menu_win);
 }
 
 static LRESULT CALLBACK amp_menu_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ENTERMENULOOP:
             SetTimer(hwnd, 1, 15, NULL);
+            g_menu_is_active = true;
             break;
         case WM_EXITMENULOOP:
             KillTimer(hwnd, 1);
+            g_menu_is_active = false;
             break;
         case WM_TIMER:
             if (wParam == 1) {
                 menu_pump_playback_tick();
+                return 0;
+            }
+            break;
+        case WM_COMMAND:
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+        case WM_MOUSEMOVE:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            if (g_menu_is_active) {
                 return 0;
             }
             break;
@@ -2120,7 +2164,6 @@ enum {
     MENU_DRAW_CLEAR,
     MENU_DRAW_TOOL_PEN,
     MENU_DRAW_TOOL_ERASER,
-    MENU_DRAW_TOOL_MARKER,
     MENU_DRAW_TOOL_LINE,
     MENU_DRAW_TOOL_RECT,
     MENU_DRAW_TOOL_CIRCLE,
@@ -2275,12 +2318,11 @@ HMENU create_windows_menu(SDL_Window* window) {
 
     AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_PEN, "Pen (1)");
     AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_ERASER, "Eraser (2)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_MARKER, "Marker (3)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_LINE, "Line (4)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_RECT, "Rectangle (5)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_CIRCLE, "Circle (6)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_FILLED_RECT, "Filled Rectangle (7)");
-    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_FILLED_CIRCLE, "Filled Circle (8)");
+    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_LINE, "Line (3)");
+    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_RECT, "Rectangle (4)");
+    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_CIRCLE, "Circle (5)");
+    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_FILLED_RECT, "Filled Rectangle (6)");
+    AppendMenu(hDrawToolsMenu, MF_STRING, MENU_DRAW_TOOL_FILLED_CIRCLE, "Filled Circle (7)");
 
     AppendMenu(hDrawingMenu, MF_STRING, MENU_DRAW_SCREENSHOT, "Screenshot\tF2");
     AppendMenu(hDrawingMenu, MF_SEPARATOR, 0, NULL);
@@ -2315,7 +2357,6 @@ void menu_set_draw_mode(bool on) {
 
     EnableMenuItem(menu, MENU_DRAW_TOOL_PEN,           on ? enable : disable);
     EnableMenuItem(menu, MENU_DRAW_TOOL_ERASER,        on ? enable : disable);
-    EnableMenuItem(menu, MENU_DRAW_TOOL_MARKER,        on ? enable : disable);
     EnableMenuItem(menu, MENU_DRAW_TOOL_LINE,          on ? enable : disable);
     EnableMenuItem(menu, MENU_DRAW_TOOL_RECT,          on ? enable : disable);
     EnableMenuItem(menu, MENU_DRAW_TOOL_CIRCLE,        on ? enable : disable);
@@ -2491,26 +2532,13 @@ static int parse_custom_aspect_ratio(const char* s, unsigned int* out_x, unsigne
 
 static void take_screenshot(VideoRenderer* vr,
                             SDL_Window* win,
-                            SDL_Renderer* ren,
+                            SDL_GLContext gl_context,
                             char* flash_text,
                             Uint32* flash_until,
                             int win_w,
                             int win_h)
 {
-    if (!vr || !win || !ren || !flash_text || !flash_until || win_w <= 0 || win_h <= 0) return;
-
-    SDL_Texture* frame_tex = vr_get_texture(vr);
-    if (!frame_tex) {
-        snprintf(flash_text, 256, "No video frame to screenshot");
-        *flash_until = SDL_GetTicks() + 900;
-        return;
-    }
-
-    int src_w = 0, src_h = 0;
-    SDL_QueryTexture(frame_tex, NULL, NULL, &src_w, &src_h);
-
-    SDL_Rect video_dst = compute_video_dst_rect(win_w, win_h, src_w, src_h, vr->ar_x, vr->ar_y);
-    video_dst = apply_zoom_to_rect(video_dst, win_w, win_h, vr->zoom_percent);
+    if (!vr || !win || !gl_context || !flash_text || !flash_until || win_w <= 0 || win_h <= 0) return;
 
     char path[1024];
     char ext[8];
@@ -2520,72 +2548,46 @@ static void take_screenshot(VideoRenderer* vr,
         return;
     }
 
-    SDL_Surface* screenshot = SDL_CreateRGBSurface(
-        0, win_w, win_h, 32,
-        0x000000FF,
-        0x0000FF00,
-        0x00FF0000,
-        0xFF000000
-    );
-
-    if (!screenshot) {
-        snprintf(flash_text, 256, "Failed to create surface");
+    Uint8* pixels = (Uint8*)malloc(win_w * win_h * 4);
+    if (!pixels) {
+        snprintf(flash_text, 256, "Failed to allocate memory");
         *flash_until = SDL_GetTicks() + 900;
         return;
     }
 
-    SDL_Texture* temp_tex = SDL_CreateTexture(
-        ren,
-        SDL_PIXELFORMAT_ARGB8888,
-        SDL_TEXTUREACCESS_TARGET,
-        win_w,
-        win_h
-    );
+    glReadPixels(0, 0, win_w, win_h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 
-    if (!temp_tex) {
-        SDL_FreeSurface(screenshot);
-        snprintf(flash_text, 256, "Failed to create texture");
+    Uint8* flipped = (Uint8*)malloc(win_w * win_h * 4);
+    if (!flipped) {
+        free(pixels);
+        snprintf(flash_text, 256, "Failed to allocate memory");
         *flash_until = SDL_GetTicks() + 900;
         return;
     }
 
-    SDL_SetRenderTarget(ren, temp_tex);
-    SDL_SetRenderDrawColor(ren, THEME_LETTERBOX_COLOR[0], THEME_LETTERBOX_COLOR[1], THEME_LETTERBOX_COLOR[2], 255);
-    SDL_RenderClear(ren);
-
-    SDL_RenderCopy(ren, frame_tex, NULL, &video_dst);
-
-    if (vr_render_subtitles(vr, vr_get_video_time(vr))) {
-        SDL_Texture* sub = vr_get_subtitle_texture(vr);
-        if (sub) SDL_RenderCopy(ren, sub, NULL, &video_dst);
+    int row_bytes = win_w * 4;
+    for (int y = 0; y < win_h; y++) {
+        memcpy(flipped + y * row_bytes, pixels + (win_h - 1 - y) * row_bytes, row_bytes);
     }
-
-    SDL_RenderReadPixels(
-        ren,
-        NULL,
-        SDL_PIXELFORMAT_RGBA32,
-        screenshot->pixels,
-        screenshot->pitch
-    );
-
-    SDL_SetRenderTarget(ren, NULL);
 
     int ok = 0;
 
     if (strcmp(ext, "png") == 0) {
-        ok = stbi_write_png(path, win_w, win_h, 4,
-                            screenshot->pixels, screenshot->pitch);
+        ok = stbi_write_png(path, win_w, win_h, 4, flipped, win_w * 4);
 
     } else if (strcmp(ext, "jpg") == 0) {
-        ok = stbi_write_jpg(path, win_w, win_h, 4,
-                            screenshot->pixels, 90);
+        ok = stbi_write_jpg(path, win_w, win_h, 4, flipped, 90);
 
     } else if (strcmp(ext, "bmp") == 0) {
-        ok = (SDL_SaveBMP(screenshot, path) == 0);
+        SDL_Surface* surf = SDL_CreateRGBSurfaceFrom(flipped, win_w, win_h, 32, win_w * 4,
+                                                       0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000);
+        if (surf) {
+            ok = (SDL_SaveBMP(surf, path) == 0);
+            SDL_FreeSurface(surf);
+        }
 
     } else if (strcmp(ext, "tga") == 0) {
-        ok = stbi_write_tga(path, win_w, win_h, 4,
-                            screenshot->pixels);
+        ok = stbi_write_tga(path, win_w, win_h, 4, flipped);
     }
 
     if (ok) {
@@ -2594,10 +2596,21 @@ static void take_screenshot(VideoRenderer* vr,
         snprintf(flash_text, 256, "Failed to save image");
     }
 
-    SDL_DestroyTexture(temp_tex);
-    SDL_FreeSurface(screenshot);
-
+    free(pixels);
+    free(flipped);
     *flash_until = SDL_GetTicks() + 900;
+
+    {
+        char exe_dir[512];
+        get_exe_dir(exe_dir, sizeof(exe_dir));
+        if (exe_dir[0]) {
+#ifdef _WIN32
+            SetCurrentDirectoryA(exe_dir);
+#else
+            chdir(exe_dir);
+#endif
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -2673,6 +2686,7 @@ int main(int argc, char** argv) {
     bool audio_menu_open = false;
     bool subtitle_menu_open = false;
     bool theme_menu_open = false;
+    bool shader_menu_open = false;
     bool playback_menu_open = false;
     bool subtitle_settings_menu_open = false;
     bool subtitle_settings_value_menu_open = false;
@@ -2716,8 +2730,8 @@ int main(int argc, char** argv) {
 
     static DrawingState draw_state = {0};
     draw_init(&draw_state);
-    SDL_Texture* draw_canvas = NULL;
-    SDL_Texture* draw_zoom_tex = NULL;
+    GLuint draw_canvas = 0;
+    GLuint draw_zoom_tex = 0;
     float draw_zoom = 1.0f;
     float draw_zoom_target = 1.0f;
     float draw_zoom_ox = 0.0f, draw_zoom_oy = 0.0f;
@@ -2829,6 +2843,7 @@ int main(int argc, char** argv) {
             fprintf(stdout, "Compiled with:\n");
             fprintf(stdout, "  Nob version: %s\n", NOB_VERSION);
             fprintf(stdout, "  SDL2 version: %d.%d.%d\n", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL);
+            fprintf(stdout, "  OpenGL version: %s\n", glGetString(GL_VERSION));
             fprintf(stdout, "  TTF version: %d.%d.%d\n", TTF_MAJOR_VERSION, TTF_MINOR_VERSION, TTF_PATCHLEVEL);
             fprintf(stdout, "  FFmpeg version: %d.%d.%d\n", LIBAVFORMAT_VERSION_MAJOR, LIBAVFORMAT_VERSION_MINOR, LIBAVFORMAT_VERSION_MICRO);
             fprintf(stdout, "  LibAss version: %d.%d.%d\n", (LIBASS_VERSION >> 24) & 0xFF, (LIBASS_VERSION >> 16) & 0xFF, (LIBASS_VERSION >> 8) & 0xFF);
@@ -2874,7 +2889,7 @@ int main(int argc, char** argv) {
             nob_log(NOB_WARNING, "Unknown argument: %s", argv[i]);
         }
     }
-    
+
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
     if (audio_driver[0]) SDL_SetHint(SDL_HINT_AUDIODRIVER, audio_driver);
 #ifdef _WIN32
@@ -2925,14 +2940,38 @@ int main(int argc, char** argv) {
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         requested_window_w > 0 ? requested_window_w : INITIAL_WINDOW_WIDTH,
         requested_window_h > 0 ? requested_window_h : INITIAL_WINDOW_HEIGHT,
-        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS |
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_OPENGL |
         (maximized ? SDL_WINDOW_MAXIMIZED : 0)
     );
 
     if (!win) { nob_log(NOB_ERROR, "SDL_CreateWindow failed: %s", SDL_GetError()); return 1; }
 
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
-    if (!ren) { SDL_DestroyWindow(win); nob_log(NOB_ERROR, "SDL_CreateRenderer failed: %s", SDL_GetError()); return 1; }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+
+    SDL_GLContext gl_context = SDL_GL_CreateContext(win);
+    if (!gl_context) { SDL_DestroyWindow(win); nob_log(NOB_ERROR, "SDL_GL_CreateContext failed: %s", SDL_GetError()); return 1; }
+
+    SDL_GL_MakeCurrent(win, gl_context);
+    SDL_GL_SetSwapInterval(1);
+
+    if (!gladLoadGLLoader((GLADloadproc) SDL_GL_GetProcAddress)) {
+        nob_log(NOB_ERROR, "Failed to load OpenGL functions");
+        SDL_GL_DeleteContext(gl_context);
+        SDL_DestroyWindow(win);
+        return 1;
+    }
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_SCISSOR_TEST);
+
+    int initial_w, initial_h;
+    SDL_GetWindowSize(win, &initial_w, &initial_h);
+    glViewport(0, 0, initial_w, initial_h);
 
     #ifdef _WIN32
     SDL_SysWMinfo wm_info;
@@ -2996,7 +3035,7 @@ int main(int argc, char** argv) {
             TTF_Quit();
             for (int i = 0; i < recent_count; i++) free(recent_files[i]);
             abspath_temp_free();
-            SDL_DestroyRenderer(ren);
+            SDL_GL_DeleteContext(gl_context);
             SDL_DestroyWindow(win);
             SDL_Quit();
             nob_log(NOB_INFO, "Exited due to save file load error");
@@ -3050,9 +3089,14 @@ int main(int argc, char** argv) {
         nob_log(NOB_ERROR, "Failed to load any UI font. Exiting.");
         return 1;
     }
+    
+    if (find_shaders())
+        nob_log(NOB_INFO, "%d shader%s found successfully", (int)shaders.count, shaders.count == 1 ? "" : "s");
+    else
+        nob_log(NOB_WARNING, "No shaders found");
 
     if (video_file) {
-        vr = vr_create(win, ren);
+        vr = vr_create(win, gl_context);
         if (vr_load(vr, video_file, hw_option)) {
             apply_audio_feature_toggles(vr, audio_os_passthrough, night_mode, ambient_glow);
             vr_set_volume(vr, volume_percent_to_gain(volume_percent));
@@ -3062,7 +3106,7 @@ int main(int argc, char** argv) {
                 subtitle_override_sizes[subtitle_size_idx],
                 subtitle_override_margins[subtitle_move_idx]
             );
-            apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+            apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
             set_window_title_for_media(win, vr, video_file);
             nob_log(NOB_INFO, "Loaded %s", video_file);
         }
@@ -3076,7 +3120,7 @@ int main(int argc, char** argv) {
             if (vr && vr->desired_win_w > 0 && vr->desired_win_h > 0) {
                 requested_window_w = vr->desired_win_w;
                 requested_window_h = vr->desired_win_h;
-                apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
             }
             if (video_file)
                 get_bookmarks_from_save_state(&save_state, video_file,
@@ -3109,7 +3153,7 @@ int main(int argc, char** argv) {
         g_current_win_menu = win_menu;
         g_menu_vr_ptr = &vr;
         g_menu_win = win;
-        g_menu_ren = ren;
+        g_menu_gl_context = gl_context;
         g_menu_paused_ptr = &paused;
         g_menu_playback_speed_ptr = &playback_speed;
         g_menu_ambient_glow_ptr = &ambient_glow;
@@ -3118,7 +3162,7 @@ int main(int argc, char** argv) {
     menu_set_draw_mode(false);
 #endif
 
-    SDL_Rect timeline_rect, timeline_hitbox, volume_rect, hamburger, menu_panel, audio_box, subtitle_box, theme_box, playback_box, subtitle_settings_box, overlay_rect;
+    SDL_Rect timeline_rect, timeline_hitbox, volume_rect, hamburger, menu_panel, audio_box, subtitle_box, theme_box, playback_box, subtitle_settings_box, video_dst, overlay_rect;
     int overlay_h = 100;
     int margin = 24;
     int win_w, win_h;
@@ -3129,17 +3173,16 @@ int main(int argc, char** argv) {
         int subtitle_style_mode = vr ? vr_get_subtitle_style_mode(vr) : 0; /* 0 none, 1 text/srt, 2 ass/ssa */
         bool subtitle_settings_applicable = subtitle_style_mode == 1;
         int subtitle_settings_row_count = subtitle_style_mode == 1 ? 3 : 0;
+        bool tflag = false;
         if (!subtitle_settings_applicable) {
             subtitle_settings_menu_open = false;
             subtitle_settings_value_menu_open = false;
             subtitle_settings_value_menu_row = -1;
         }
 
-        if (overlay_target == 0.0) {
-            SDL_ShowCursor(SDL_DISABLE);
-        } else {
-            SDL_ShowCursor(SDL_ENABLE);
-        }
+        SDL_GetWindowSize(win, &win_w, &win_h);
+        g_screen_w = win_w;
+        g_screen_h = win_h;
 
         {
             bool fullscreen_active = (SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0;
@@ -3362,22 +3405,37 @@ int main(int argc, char** argv) {
 
             if (e.type == SDL_WINDOWEVENT) {
                 if (e.window.event == SDL_WINDOWEVENT_RESIZED || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                    int new_w = e.window.data1;
+                    int new_h = e.window.data2;
+                    glViewport(0, 0, new_w, new_h);
+                    
                     if (vr) {
                         vr->subtitle_texture_valid = 0;
                         
                         if (vr->subtitle_texture) {
-                            SDL_DestroyTexture(vr->subtitle_texture);
-                            vr->subtitle_texture = NULL;
+                            glDeleteTextures(1, &vr->subtitle_texture);
+                            vr->subtitle_texture = 0;
                         }
                     }
                     
                     if (draw_mode_active && draw_canvas) {
-                        SDL_DestroyTexture(draw_canvas);
-                        draw_canvas = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, e.window.data1, e.window.data2);
-                        if (draw_canvas) {
-                            SDL_SetTextureBlendMode(draw_canvas, SDL_BLENDMODE_BLEND);
-                            draw_state.needs_full_redraw = 1;
+                        if (draw_canvas) glDeleteTextures(1, &draw_canvas);
+                        int canvas_w = e.window.data1;
+                        int canvas_h = e.window.data2;
+                        glGenTextures(1, &draw_canvas);
+                        glBindTexture(GL_TEXTURE_2D, draw_canvas);
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, canvas_w, canvas_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        
+                        if (draw_state.canvas_buf) free(draw_state.canvas_buf);
+                        draw_state.canvas_buf = (Uint8*)malloc(canvas_w * canvas_h * 4);
+                        if (draw_state.canvas_buf) {
+                            memset(draw_state.canvas_buf, 0, canvas_w * canvas_h * 4);
+                            draw_state.canvas_buf_w = canvas_w;
+                            draw_state.canvas_buf_h = canvas_h;
                         }
+                        draw_state.needs_full_redraw = 1;
                     }
                 }
             }
@@ -3403,7 +3461,7 @@ int main(int argc, char** argv) {
                                 }
                                 #endif
                                 video_file = f;
-                                if (!vr) vr = vr_create(win, ren);
+                                if (!vr) vr = vr_create(win, gl_context);
                                 if (vr_load(vr, f, hw_option)) {
                                     apply_audio_feature_toggles(vr, audio_os_passthrough, night_mode, ambient_glow);
                                     #if SAVE_FILE
@@ -3421,7 +3479,7 @@ int main(int argc, char** argv) {
                                         requested_window_w = vr->desired_win_w;
                                         requested_window_h = vr->desired_win_h;
                                     }
-                                    apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                                    apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
                                     add_recent_file(f);
                                     set_window_title_for_media(win, vr, f);
                                     nob_log(NOB_INFO, "Loaded %s", f);
@@ -3451,7 +3509,7 @@ int main(int argc, char** argv) {
                                 }
                                 #endif
                                 video_file = selected_recent;
-                                if (!vr) vr = vr_create(win, ren);
+                                if (!vr) vr = vr_create(win, gl_context);
                                 if (vr_load(vr, video_file, hw_option)) {
                                     apply_audio_feature_toggles(vr, audio_os_passthrough, night_mode, ambient_glow);
                                     #if SAVE_FILE
@@ -3469,7 +3527,7 @@ int main(int argc, char** argv) {
                                         requested_window_w = vr->desired_win_w;
                                         requested_window_h = vr->desired_win_h;
                                     }
-                                    apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                                    apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
                                     add_recent_file(video_file);
                                     set_window_title_for_media(win, vr, video_file);
                                     nob_log(NOB_INFO, "Loaded %s", video_file);
@@ -3537,7 +3595,7 @@ int main(int argc, char** argv) {
                                 requested_window_h = 0;
                                 if (vr) { vr->desired_win_w = 0; vr->desired_win_h = 0; }
                                 if (vr) {
-                                    apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                                    apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
                                 }
                             } else {
                                 if (id == MENU_RESOLUTION_480P) {
@@ -3598,7 +3656,7 @@ int main(int argc, char** argv) {
                                 requested_window_h = 0;
                                 vr->desired_win_w = 0;
                                 vr->desired_win_h = 0;
-                                apply_window_size_for_video(win, vr_get_texture(vr), 0, 0);
+                                apply_window_size_for_video(win, vr, 0, 0);
                                 snprintf(flash_text, sizeof(flash_text), "Reset: zoom, aspect ratio, resolution");
                                 flash_until = SDL_GetTicks() + 1200;
                             }
@@ -3635,7 +3693,7 @@ int main(int argc, char** argv) {
                             navigate_media(
                                 &vr,
                                 win,
-                                ren,
+                                gl_context,
                                 &video_file,
                                 id == MENU_NEXT_MEDIA ? 1 : -1,
                                 paused,
@@ -3660,7 +3718,7 @@ int main(int argc, char** argv) {
                             navigate_media(
                                 &vr,
                                 win,
-                                ren,
+                                gl_context,
                                 &video_file,
                                 id == MENU_NEXT_MEDIA_WRAP ? 1 : -1,
                                 paused,
@@ -3850,7 +3908,7 @@ int main(int argc, char** argv) {
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_UNDO && vr) {
                             if (!hist_undo(history, &history_count, &history_pos,
-                                    &vr, win, ren, &video_file, paused, &volume_percent,
+                                    &vr, win, gl_context, &video_file, paused, &volume_percent,
                                     subtitle_override_colors[subtitle_color_idx],
                                     subtitle_override_sizes[subtitle_size_idx],
                                     subtitle_override_margins[subtitle_move_idx],
@@ -3861,7 +3919,7 @@ int main(int argc, char** argv) {
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_REDO && vr) {
                             if (!hist_redo(history, &history_count, &history_pos,
-                                    &vr, win, ren, &video_file, paused, &volume_percent,
+                                    &vr, win, gl_context, &video_file, paused, &volume_percent,
                                     subtitle_override_colors[subtitle_color_idx],
                                     subtitle_override_sizes[subtitle_size_idx],
                                     subtitle_override_margins[subtitle_move_idx],
@@ -3871,16 +3929,19 @@ int main(int argc, char** argv) {
                             }
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_DRAW_SCREENSHOT && vr) {
-                            take_screenshot(vr, win, ren, flash_text, &flash_until, win_w, win_h);
+                            take_screenshot(vr, win, gl_context, flash_text, &flash_until, win_w, win_h);
                         } else if (id == MENU_DRAW_ENTER && vr) {
                             if (!draw_mode_active) {
                                 draw_mode_active = 1;
                                 draw_mode_was_paused = paused;
                                 paused = true;
                                 if (vr) vr_set_paused(vr, paused);
-                                if (draw_canvas) SDL_DestroyTexture(draw_canvas);
-                                draw_canvas = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, win_w, win_h);
-                                SDL_SetTextureBlendMode(draw_canvas, SDL_BLENDMODE_BLEND);
+                                if (draw_canvas) glDeleteTextures(1, &draw_canvas);
+                                glGenTextures(1, &draw_canvas);
+                                glBindTexture(GL_TEXTURE_2D, draw_canvas);
+                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, win_w, win_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                                 draw_notify_canvas_resized(&draw_state, win_w, win_h);
                                 menu_set_draw_mode(true);
                                 snprintf(flash_text, sizeof(flash_text), "Draw Mode: ON (Paused)");
@@ -3896,19 +3957,18 @@ int main(int argc, char** argv) {
                                 flash_until = SDL_GetTicks() + 900;
                             }
                         } else if (id == MENU_DRAW_EXPORT_WITH_FRAME && vr && draw_canvas && draw_mode_active) {
-                            SDL_Texture* frame_tex = vr_get_texture(vr);
+                            YUVTextures frame_tex = vr_get_texture(vr);
                             SDL_Rect video_dst = {0, 0, win_w, win_h};
-                            if (frame_tex) {
-                                int src_w = 0, src_h = 0;
-                                SDL_QueryTexture(frame_tex, NULL, NULL, &src_w, &src_h);
+                            if (frame_tex.y) {
+                                int src_w = vr->width, src_h = vr->height;
                                 video_dst = compute_video_dst_rect(win_w, win_h, src_w, src_h, vr->ar_x, vr->ar_y);
                                 video_dst = apply_zoom_to_rect(video_dst, win_w, win_h, vr->zoom_percent);
                             }
-                            draw_export(ren, draw_canvas, frame_tex, video_dst, win_w, win_h, 1, &draw_state);
+                            draw_export(draw_canvas, win_w, win_h, 1, vr);
                             snprintf(flash_text, sizeof(flash_text), "Drawing exported");
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_DRAW_EXPORT_ONLY && draw_canvas && draw_mode_active) {
-                            draw_export(ren, draw_canvas, NULL, (SDL_Rect){0,0,0,0}, win_w, win_h, 0, &draw_state);
+                            draw_export(draw_canvas, win_w, win_h, 0, NULL);
                             snprintf(flash_text, sizeof(flash_text), "Drawing exported");
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_DRAW_CLEAR && draw_mode_active) {
@@ -3922,10 +3982,6 @@ int main(int argc, char** argv) {
                         } else if (id == MENU_DRAW_TOOL_ERASER && draw_mode_active) {
                             draw_state.current_tool = TOOL_ERASER;
                             snprintf(flash_text, sizeof(flash_text), "Tool: Eraser");
-                            flash_until = SDL_GetTicks() + 900;
-                        } else if (id == MENU_DRAW_TOOL_MARKER && draw_mode_active) {
-                            draw_state.current_tool = TOOL_MARKER;
-                            snprintf(flash_text, sizeof(flash_text), "Tool: Marker (Contrast)");
                             flash_until = SDL_GetTicks() + 900;
                         } else if (id == MENU_DRAW_TOOL_LINE && draw_mode_active) {
                             draw_state.current_tool = TOOL_LINE;
@@ -4033,7 +4089,7 @@ int main(int argc, char** argv) {
                         }
                         #endif
                         video_file = f;
-                        if (!vr) vr = vr_create(win, ren);
+                        if (!vr) vr = vr_create(win, gl_context);
                         if (vr_load(vr, f, hw_option)) {
                             apply_audio_feature_toggles(vr, audio_os_passthrough, night_mode, ambient_glow);
                             #if SAVE_FILE
@@ -4051,7 +4107,7 @@ int main(int argc, char** argv) {
                                 requested_window_w = vr->desired_win_w;
                                 requested_window_h = vr->desired_win_h;
                             }
-                            apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                            apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
                             add_recent_file(f);
                             set_window_title_for_media(win, vr, f);
                             nob_log(NOB_INFO, "Loaded %s", f);
@@ -4098,7 +4154,15 @@ int main(int argc, char** argv) {
                 #endif
 
                 if (key==SDLK_F2 && vr) {
-                    take_screenshot(vr, win, ren, flash_text, &flash_until, win_w, win_h);
+                    take_screenshot(vr, win, gl_context, flash_text, &flash_until, win_w, win_h);
+                }
+
+                if (key==SDLK_F12 && (e.key.keysym.mod & KMOD_ALT)) {
+                    shader_menu_open = !shader_menu_open;
+                }
+
+                if (key==SDLK_m && (e.key.keysym.mod & (KMOD_ALT | KMOD_SHIFT | KMOD_CTRL))) {
+                    tflag = true;
                 }
                 
                 if (key==SDLK_F11 || (key==SDLK_RETURN && (e.key.keysym.mod & KMOD_ALT))) {
@@ -4146,7 +4210,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (key==SDLK_m && (e.key.keysym.mod & KMOD_ALT)) {
+                if (key==SDLK_m && (e.key.keysym.mod & KMOD_ALT) && !(e.key.keysym.mod & KMOD_CTRL)) {
                     SDL_MinimizeWindow(win);
                 }
                 if (key == SDLK_LEFT && (e.key.keysym.mod & KMOD_ALT) && vr) {
@@ -4168,7 +4232,7 @@ int main(int argc, char** argv) {
                         navigate_media(
                             &vr,
                             win,
-                            ren,
+                            gl_context,
                             &video_file,
                             1,
                             paused,
@@ -4193,7 +4257,7 @@ int main(int argc, char** argv) {
                         navigate_media(
                             &vr,
                             win,
-                            ren,
+                            gl_context,
                             &video_file,
                             1,
                             paused,
@@ -4221,7 +4285,7 @@ int main(int argc, char** argv) {
                         navigate_media(
                             &vr,
                             win,
-                            ren,
+                            gl_context,
                             &video_file,
                             -1,
                             paused,
@@ -4246,7 +4310,7 @@ int main(int argc, char** argv) {
                     navigate_media(
                         &vr,
                         win,
-                        ren,
+                        gl_context,
                         &video_file,
                         -1,
                         paused,
@@ -4361,7 +4425,7 @@ int main(int argc, char** argv) {
                 }
                 if (key == SDLK_z && (e.key.keysym.mod & KMOD_CTRL) && !(e.key.keysym.mod & KMOD_SHIFT) && vr && !draw_mode_active) {
                     if (!hist_undo(history, &history_count, &history_pos,
-                            &vr, win, ren, &video_file, paused, &volume_percent,
+                            &vr, win, gl_context, &video_file, paused, &volume_percent,
                             subtitle_override_colors[subtitle_color_idx],
                             subtitle_override_sizes[subtitle_size_idx],
                             subtitle_override_margins[subtitle_move_idx],
@@ -4373,7 +4437,7 @@ int main(int argc, char** argv) {
                 }
                 if (key == SDLK_y && (e.key.keysym.mod & KMOD_CTRL) && vr && !draw_mode_active) {
                     if (!hist_redo(history, &history_count, &history_pos,
-                            &vr, win, ren, &video_file, paused, &volume_percent,
+                            &vr, win, gl_context, &video_file, paused, &volume_percent,
                             subtitle_override_colors[subtitle_color_idx],
                             subtitle_override_sizes[subtitle_size_idx],
                             subtitle_override_margins[subtitle_move_idx],
@@ -4516,7 +4580,7 @@ int main(int argc, char** argv) {
                         if (vr) {
                             vr->desired_win_w = 0;
                             vr->desired_win_h = 0;
-                            apply_window_size_for_video(win, vr_get_texture(vr), requested_window_w, requested_window_h);
+                            apply_window_size_for_video(win, vr, requested_window_w, requested_window_h);
                             #if SAVE_FILE
                             if (video_file) { fill_save_state_from_vr(vr, &save_state, video_file, paused, volume_percent); write_save_state(SAVE_FILE_PATH, &save_state); }
                             #endif
@@ -4587,7 +4651,7 @@ int main(int argc, char** argv) {
                     requested_window_h = 0;
                     vr->desired_win_w = 0;
                     vr->desired_win_h = 0;
-                    apply_window_size_for_video(win, vr_get_texture(vr), 0, 0);
+                    apply_window_size_for_video(win, vr, 0, 0);
                     snprintf(flash_text, sizeof(flash_text), "Reset: zoom, aspect ratio, resolution");
                     flash_until = SDL_GetTicks() + 1200;
                 }
@@ -4608,12 +4672,22 @@ int main(int argc, char** argv) {
                     text_input_open(&ti, "Speed (e.g. 2, 3x):", speed_hint[0] ? speed_hint : "", 16);
                     ti_purpose = TI_SET_SPEED;
                 }
-                if ((key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) && (e.key.keysym.mod & KMOD_CTRL) && vr) {
+                if ((key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) && (e.key.keysym.mod & KMOD_CTRL) && (e.key.keysym.mod & KMOD_SHIFT) && vr) {
+                    vr_set_zoom(vr, vr->zoom_percent + 1);
+                    snprintf(flash_text, sizeof(flash_text), "Zoom: %d%%", vr->zoom_percent);
+                    flash_until = SDL_GetTicks() + 900;
+                }
+                if ((key == SDLK_MINUS || key == SDLK_KP_MINUS) && (e.key.keysym.mod & KMOD_CTRL) && (e.key.keysym.mod & KMOD_SHIFT) && vr) {
+                    vr_set_zoom(vr, vr->zoom_percent - 1);
+                    snprintf(flash_text, sizeof(flash_text), "Zoom: %d%%", vr->zoom_percent);
+                    flash_until = SDL_GetTicks() + 900;
+                }
+                if ((key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) && (e.key.keysym.mod & KMOD_CTRL) && !(e.key.keysym.mod & KMOD_SHIFT) && vr) {
                     vr_set_zoom(vr, vr->zoom_percent + 25);
                     snprintf(flash_text, sizeof(flash_text), "Zoom: %d%%", vr->zoom_percent);
                     flash_until = SDL_GetTicks() + 900;
                 }
-                if ((key == SDLK_MINUS || key == SDLK_KP_MINUS) && (e.key.keysym.mod & KMOD_CTRL) && vr) {
+                if ((key == SDLK_MINUS || key == SDLK_KP_MINUS) && (e.key.keysym.mod & KMOD_CTRL) && !(e.key.keysym.mod & KMOD_SHIFT) && vr) {
                     vr_set_zoom(vr, vr->zoom_percent - 25);
                     snprintf(flash_text, sizeof(flash_text), "Zoom: %d%%", vr->zoom_percent);
                     flash_until = SDL_GetTicks() + 900;
@@ -4628,9 +4702,12 @@ int main(int argc, char** argv) {
                         paused = true;
                         if (vr) vr_set_paused(vr, paused);
                         
-                        if (draw_canvas) SDL_DestroyTexture(draw_canvas);
-                        draw_canvas = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, win_w, win_h);
-                        SDL_SetTextureBlendMode(draw_canvas, SDL_BLENDMODE_BLEND);
+                        if (draw_canvas) glDeleteTextures(1, &draw_canvas);
+                        glGenTextures(1, &draw_canvas);
+                        glBindTexture(GL_TEXTURE_2D, draw_canvas);
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, win_w, win_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                         draw_notify_canvas_resized(&draw_state, win_w, win_h);
                         snprintf(flash_text, sizeof(flash_text), "Draw Mode: ON (Paused)");
                     } else {
@@ -4643,16 +4720,15 @@ int main(int argc, char** argv) {
                 
                 if (draw_mode_active) {
                     if ((key == SDLK_e || key == SDLK_F3) && vr && draw_canvas) {
-                        SDL_Texture* frame_tex = vr_get_texture(vr);
+                        YUVTextures frame_tex = vr_get_texture(vr);
                         SDL_Rect video_dst = {0, 0, win_w, win_h};
-                        if (frame_tex) {
-                            int src_w = 0, src_h = 0;
-                            SDL_QueryTexture(frame_tex, NULL, NULL, &src_w, &src_h);
+                        if (frame_tex.y) {
+                            int src_w = vr->width, src_h = vr->height;
                             video_dst = compute_video_dst_rect(win_w, win_h, src_w, src_h, vr->ar_x, vr->ar_y);
                             video_dst = apply_zoom_to_rect(video_dst, win_w, win_h, vr->zoom_percent);
                         }
                         int include_video = !(e.key.keysym.mod & KMOD_SHIFT);
-                        draw_export(ren, draw_canvas, frame_tex, video_dst, win_w, win_h, include_video, &draw_state);
+                        draw_export(draw_canvas, win_w, win_h, include_video, vr);
                         snprintf(flash_text, sizeof(flash_text), "Drawing exported");
                         flash_until = SDL_GetTicks() + 900;
                     }
@@ -4715,12 +4791,11 @@ int main(int argc, char** argv) {
                     
                     if (key == SDLK_1) { draw_state.current_tool = TOOL_PEN; snprintf(flash_text, sizeof(flash_text), "Tool: Pen"); flash_until = SDL_GetTicks() + 900; }
                     if (key == SDLK_2) { draw_state.current_tool = TOOL_ERASER; snprintf(flash_text, sizeof(flash_text), "Tool: Eraser"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_3) { draw_state.current_tool = TOOL_MARKER; snprintf(flash_text, sizeof(flash_text), "Tool: Marker (Contrast)"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_4) { draw_state.current_tool = TOOL_LINE; snprintf(flash_text, sizeof(flash_text), "Tool: Line"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_5) { draw_state.current_tool = TOOL_RECT; snprintf(flash_text, sizeof(flash_text), "Tool: Rectangle"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_6) { draw_state.current_tool = TOOL_CIRCLE; snprintf(flash_text, sizeof(flash_text), "Tool: Circle"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_7) { draw_state.current_tool = TOOL_FILLED_RECT; snprintf(flash_text, sizeof(flash_text), "Tool: Filled Rect"); flash_until = SDL_GetTicks() + 900; }
-                    if (key == SDLK_8) { draw_state.current_tool = TOOL_FILLED_CIRCLE; snprintf(flash_text, sizeof(flash_text), "Tool: Filled Circle"); flash_until = SDL_GetTicks() + 900; }
+                    if (key == SDLK_3) { draw_state.current_tool = TOOL_LINE; snprintf(flash_text, sizeof(flash_text), "Tool: Line"); flash_until = SDL_GetTicks() + 900; }
+                    if (key == SDLK_4) { draw_state.current_tool = TOOL_RECT; snprintf(flash_text, sizeof(flash_text), "Tool: Rectangle"); flash_until = SDL_GetTicks() + 900; }
+                    if (key == SDLK_5) { draw_state.current_tool = TOOL_CIRCLE; snprintf(flash_text, sizeof(flash_text), "Tool: Circle"); flash_until = SDL_GetTicks() + 900; }
+                    if (key == SDLK_6) { draw_state.current_tool = TOOL_FILLED_RECT; snprintf(flash_text, sizeof(flash_text), "Tool: Filled Rect"); flash_until = SDL_GetTicks() + 900; }
+                    if (key == SDLK_7) { draw_state.current_tool = TOOL_FILLED_CIRCLE; snprintf(flash_text, sizeof(flash_text), "Tool: Filled Circle"); flash_until = SDL_GetTicks() + 900; }
                 }
             }
 
@@ -4776,7 +4851,7 @@ int main(int argc, char** argv) {
                     }
                     DrawTool saved_tool = draw_state.current_tool;
                     draw_state.current_tool = TOOL_ERASER;
-                    draw_begin_stroke(&draw_state, dmx, dmy, ren, draw_canvas);
+                    draw_begin_stroke(&draw_state, dmx, dmy);
                     draw_state.current_tool = saved_tool;
                 } else if (point_in_rect(mx, my, timeline_hitbox)) {
                     double dur = vr ? vr_get_duration(vr) : 0.0;
@@ -4862,7 +4937,7 @@ int main(int argc, char** argv) {
                         dmy = (int)((my - draw_zoom_oy) / draw_zoom);
                     }
                     if (!draw_palette_click(&draw_state, dmx, dmy, win_w, win_h)) {
-                        draw_begin_stroke(&draw_state, dmx, dmy, ren, draw_canvas);
+                        draw_begin_stroke(&draw_state, dmx, dmy);
                     }
                     click_processed = true;
                 }
@@ -5228,8 +5303,66 @@ int main(int argc, char** argv) {
                         subtitle_settings_menu_open = false;
                     }
                     click_processed = true;
-                }
-                else if (bm_ctx_open) {
+                } else if (shader_menu_open) {
+                    int item_h = 24;
+                    int padding_y = 8;
+                    int shader_count = shaders.count;
+                    
+                    int menu_w = 280;
+                    int menu_h = padding_y
+                               + item_h + padding_y
+                               + (shader_count * item_h)
+                               + padding_y
+                               + item_h + padding_y
+                               + (2 * item_h)
+                               + padding_y;
+                    
+                    SDL_Rect menu_rect = { video_dst.x, video_dst.y, menu_w, menu_h };
+                    
+                    if (point_in_rect(mx, my, menu_rect)) {
+                        int y_pos = menu_rect.y + padding_y;
+                        int idx = -1;
+                        
+                        y_pos += item_h + padding_y/2;
+                        
+                        for (int i = 0; i < shader_count; i++) {
+                            SDL_Rect item = { menu_rect.x, y_pos, menu_w, item_h };
+                            if (point_in_rect(mx, my, item)) {
+                                idx = i;
+                                break;
+                            }
+                            y_pos += item_h;
+                        }
+                        
+                        if (idx >= 0) {
+                            Shader* current_shader = vr_get_overlay_shader(vr);
+                            Shader* clicked_shader = &shaders.items[idx];
+                            
+                            if (current_shader == clicked_shader && vr_get_overlay_shader_program(vr) != 0) {
+                                vr_load_overlay_shader(vr, NULL);
+                            } else {
+                                vr_load_overlay_shader(vr, clicked_shader);
+                            }
+                        } else {
+                            y_pos += padding_y/2;
+                            y_pos += item_h;
+                            
+                            SDL_Rect apply_subs_item = { menu_rect.x, y_pos, menu_w, item_h };
+                            if (point_in_rect(mx, my, apply_subs_item)) {
+                                vr_set_overlay_shader_apply_to_subs(vr, !vr_get_overlay_shader_apply_to_subs(vr));
+                            }
+
+                            y_pos += item_h;
+
+                            SDL_Rect include_letterbox_item = { menu_rect.x, y_pos, menu_w, item_h };
+                            if (point_in_rect(mx, my, include_letterbox_item)) {
+                                vr_set_overlay_shader_include_letterbox(vr, !vr_get_overlay_shader_include_letterbox(vr));
+                            }
+                        }
+                    } else {
+                        shader_menu_open = false;
+                    }
+                } else if (bm_ctx_open) {
                     int ctx_item = -1;
                     int ctx_w = 150, ctx_item_h = 26;
                     int total_h = ctx_item_h * 3 + 8;
@@ -5375,7 +5508,7 @@ int main(int argc, char** argv) {
                         ux = (int)((ux - draw_zoom_ox) / draw_zoom);
                         uy = (int)((uy - draw_zoom_oy) / draw_zoom);
                     }
-                    draw_end_stroke(&draw_state, ux, uy, ren, draw_canvas);
+                    draw_end_stroke(&draw_state, ux, uy);
                 }
                 
                 if (dragging_timeline && vr) {
@@ -5401,7 +5534,7 @@ int main(int argc, char** argv) {
                         ux = (int)((ux - draw_zoom_ox) / draw_zoom);
                         uy = (int)((uy - draw_zoom_oy) / draw_zoom);
                     }
-                    draw_end_stroke(&draw_state, ux, uy, ren, draw_canvas);
+                    draw_end_stroke(&draw_state, ux, uy);
                 }
             }
 
@@ -5412,7 +5545,7 @@ int main(int argc, char** argv) {
                         cx = (int)((cx - draw_zoom_ox) / draw_zoom);
                         cy = (int)((cy - draw_zoom_oy) / draw_zoom);
                     }
-                    draw_continue_stroke(&draw_state, cx, cy, ren, draw_canvas);
+                    draw_continue_stroke(&draw_state, cx, cy);
                 }
                 
                 if (dragging_timeline && vr) {
@@ -5444,6 +5577,12 @@ int main(int argc, char** argv) {
         
         overlay_alpha = lerpf(overlay_alpha, overlay_target, clampf(dt * 6.0f, 0.0f, 1.0f));
 
+        if (overlay_target == 0.0) {
+            SDL_ShowCursor(SDL_DISABLE);
+        } else {
+            SDL_ShowCursor(SDL_ENABLE);
+        }
+
         if (draw_mode_active && !(SDL_GetModState() & KMOD_ALT)) {
             draw_zoom_target = 1.0f;
             draw_zoom_ox_target = 0.0f;
@@ -5463,45 +5602,85 @@ int main(int argc, char** argv) {
 
         if (draw_mode_active) {
             int ztw = 0, zth = 0;
-            if (draw_zoom_tex) SDL_QueryTexture(draw_zoom_tex, NULL, NULL, &ztw, &zth);
+            if (draw_zoom_tex) {
+                glBindTexture(GL_TEXTURE_2D, draw_zoom_tex);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &ztw);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &zth);
+            }
             if (!draw_zoom_tex || ztw != win_w || zth != win_h) {
-                if (draw_zoom_tex) SDL_DestroyTexture(draw_zoom_tex);
-                draw_zoom_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888,
-                                                  SDL_TEXTUREACCESS_TARGET, win_w, win_h);
+                if (draw_zoom_tex) glDeleteTextures(1, &draw_zoom_tex);
+                glGenTextures(1, &draw_zoom_tex);
+                glBindTexture(GL_TEXTURE_2D, draw_zoom_tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, win_w, win_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             }
         }
 
         bool using_zoom_tex = draw_mode_active && draw_zoom_tex && fabsf(draw_zoom - 1.0f) > 0.001f;
-        if (using_zoom_tex)
-            SDL_SetRenderTarget(ren, draw_zoom_tex);
 
-        SDL_SetRenderDrawColor(ren, THEME_LETTERBOX_COLOR[0], THEME_LETTERBOX_COLOR[1], THEME_LETTERBOX_COLOR[2], 255);
-        SDL_RenderClear(ren);
+        glClearColor(THEME_LETTERBOX_COLOR[0]/255.0f, THEME_LETTERBOX_COLOR[1]/255.0f, THEME_LETTERBOX_COLOR[2]/255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
 
-        SDL_Rect video_dst = {0, 0, win_w, win_h};
+        video_dst = (SDL_Rect){0, 0, win_w, win_h};
         double   video_time = 0.0;
         if (vr) {
             if (!paused) {
                 run_playback_tick(vr, playback_speed);
             }
-            SDL_Texture* tex = vr_get_texture(vr);
-            if (tex) {
-                int src_w = 0;
-                int src_h = 0;
-                SDL_QueryTexture(tex, NULL, NULL, &src_w, &src_h);
+            YUVTextures yuv_tex = vr_get_texture(vr);
+            if (yuv_tex.y) {
+                int src_w = vr->width;
+                int src_h = vr->height;
                 video_dst = compute_video_dst_rect(win_w, win_h, src_w, src_h, vr->ar_x, vr->ar_y);
                 video_dst = apply_zoom_to_rect(video_dst, win_w, win_h, vr->zoom_percent);
                 if (ambient_glow && vr_get_ambient_glow(vr)) {
-                    SDL_Color ag_top[AMBIENT_ZONES], ag_bottom[AMBIENT_ZONES], ag_left[AMBIENT_ZONES], ag_right[AMBIENT_ZONES];
+                    static SDL_Color ag_top[AMBIENT_ZONES], ag_bottom[AMBIENT_ZONES], ag_left[AMBIENT_ZONES], ag_right[AMBIENT_ZONES];
                     vr_get_ambient_colors(vr, ag_top, ag_bottom, ag_left, ag_right);
-                    draw_ambient_glow(ren, video_dst, win_w, win_h, ag_top, ag_bottom, ag_left, ag_right);
+                    draw_ambient_glow(vr, video_dst, win_w, win_h, ag_top, ag_bottom, ag_left, ag_right);
                 }
-                SDL_RenderCopy(ren, tex, NULL, &video_dst);
+                gl_render_yuv_texture(yuv_tex, video_dst.x, video_dst.y, video_dst.w, video_dst.h, win_w, win_h);
             }
             video_time = vr_get_video_time(vr);
+            
+            if (!vr_get_overlay_shader_apply_to_subs(vr)) {
+                if (vr_get_overlay_shader_include_letterbox(vr)) {
+                    vr_capture_framebuffer_for_overlay(vr, 0, 0, win_w, win_h);
+                    vr_render_overlay_shader(vr, 0, 0, win_w, win_h, win_w, win_h);
+                } else {
+                    vr_capture_framebuffer_for_overlay(vr, video_dst.x, win_h - video_dst.y - video_dst.h, video_dst.w, video_dst.h);
+                    vr_render_overlay_shader(vr, video_dst.x, video_dst.y, video_dst.w, video_dst.h, win_w, win_h);
+                }
+            }
+            
             if (vr_render_subtitles(vr, video_time)) {
-                SDL_Texture* sub = vr_get_subtitle_texture(vr);
-                if (sub) SDL_RenderCopy(ren, sub, NULL, &video_dst);
+                GLuint sub = vr_get_subtitle_texture(vr);
+                if (sub) gl_render_texture(sub, video_dst.x, video_dst.y, video_dst.w, video_dst.h, win_w, win_h);
+            }
+            if (vr_get_overlay_shader_apply_to_subs(vr)) {
+                if (vr_get_overlay_shader_include_letterbox(vr)) {
+                    vr_capture_framebuffer_for_overlay(vr, 0, 0, win_w, win_h);
+                    vr_render_overlay_shader(vr, 0, 0, win_w, win_h, win_w, win_h);
+                } else {
+                    vr_capture_framebuffer_for_overlay(vr, video_dst.x, win_h - video_dst.y - video_dst.h, video_dst.w, video_dst.h);
+                    vr_render_overlay_shader(vr, video_dst.x, video_dst.y, video_dst.w, video_dst.h, win_w, win_h);
+                }
+            }
+        }
+
+        if (tflag) {
+            int stripe_height = win_h / 5;
+            SDL_Color colors[] = {
+                {91, 206, 250, 255},
+                {245, 169, 208, 255},
+                {255, 255, 255, 255},
+                {245, 169, 208, 255},
+                {91, 206, 250, 255}
+            };
+            
+            for (int i = 0; i < 5; i++) {
+                SDL_Rect stripe = {video_dst.x, i * stripe_height, video_dst.w, stripe_height};
+                draw_rect(stripe, colors[i], win_w, win_h);
             }
         }
 
@@ -5513,20 +5692,94 @@ int main(int argc, char** argv) {
                 lmx = (int)((mouse_x - draw_zoom_ox) / draw_zoom);
                 lmy = (int)((mouse_y - draw_zoom_oy) / draw_zoom);
             }
-            draw_render_all(ren, draw_canvas, &draw_state, (SDL_Rect){0, 0, win_w, win_h}, video_dst, video_time);
-            draw_render_preview(ren, &draw_state, lmx, lmy);
-            draw_render_palette(ren, &draw_state, win_w, win_h);
+            
+            draw_render_all(draw_canvas, &draw_state);
+            if (draw_state.canvas_buf) {
+                Uint8* temp_buf = (Uint8*)malloc(draw_state.canvas_buf_w * draw_state.canvas_buf_h * 4);
+                if (temp_buf) {
+                    memcpy(temp_buf, draw_state.canvas_buf, draw_state.canvas_buf_w * draw_state.canvas_buf_h * 4);
+                    draw_render_preview(&draw_state, lmx, lmy, temp_buf, draw_state.canvas_buf_w, draw_state.canvas_buf_h);
+                    glBindTexture(GL_TEXTURE_2D, draw_canvas);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, draw_state.canvas_buf_w, draw_state.canvas_buf_h, GL_RGBA, GL_UNSIGNED_BYTE, temp_buf);
+                    free(temp_buf);
+                } else {
+                    glBindTexture(GL_TEXTURE_2D, draw_canvas);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, draw_state.canvas_buf_w, draw_state.canvas_buf_h, GL_RGBA, GL_UNSIGNED_BYTE, draw_state.canvas_buf);
+                }
+            }
+            gl_render_texture(draw_canvas, 0, 0, win_w, win_h, win_w, win_h);
         }
 
-        if (overlay_alpha > 0.01f) {
-            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        if (shader_menu_open) {
+            int mouse_x_menu = 0;
+            int mouse_y_menu = 0;
+            SDL_GetMouseState(&mouse_x_menu, &mouse_y_menu);
+            SDL_Color text =   { THEME_TEXT_COLOR[0],   THEME_TEXT_COLOR[1],   THEME_TEXT_COLOR[2],   (Uint8)(255) };
+            
+            int item_h = 24;
+            int padding_x = 12;
+            int padding_y = 8;
+            int shader_count = shaders.count;
+            
+            int menu_w = 280;
+            int menu_h = padding_y
+                        + item_h + padding_y
+                        + (shader_count * item_h)
+                        + padding_y
+                        + item_h + padding_y
+                        + (2 * item_h);
+            
+            SDL_Rect menu_rect = { video_dst.x, video_dst.y, menu_w, menu_h };
+            
+            draw_rect(menu_rect, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220) }, win_w, win_h);
+            
+            int y_pos = menu_rect.y + padding_y;
+            
+            draw_text_shadow(menu_rect.x + padding_x, y_pos, "Shaders:", text, win_w, win_h);
+            y_pos += item_h;
+            
+            for (int i = 0; i < shader_count; i++) {
+                SDL_Rect item = { menu_rect.x, y_pos + padding_y/2, menu_w, item_h };
+                if (point_in_rect(mouse_x_menu, mouse_y_menu, item)) {
+                    draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140) }, win_w, win_h);
+                }
+                char shader_label[256];
+                snprintf(shader_label, sizeof(shader_label), "[%c] %s", vr_get_overlay_shader_program(vr) != 0 && &shaders.items[i] == vr_get_overlay_shader(vr) ? 'x' : ' ', shaders.items[i].shader_name);
+                draw_text_shadow(item.x + padding_x, y_pos + (item_h - 14) / 2, shader_label, text, win_w, win_h);
+                y_pos += item_h;
+            }
+            
+            y_pos += padding_y;
+            
+            draw_text_shadow(menu_rect.x + padding_x, y_pos, "Options:", text, win_w, win_h);
+            y_pos += item_h;
+            
+            SDL_Rect apply_subs_item = { menu_rect.x, y_pos + padding_y/2, menu_w, item_h };
+            if (point_in_rect(mouse_x_menu, mouse_y_menu, apply_subs_item)) {
+                draw_rect(apply_subs_item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140) }, win_w, win_h);
+            }
+            char apply_subs_text[256];
+            snprintf(apply_subs_text, sizeof(apply_subs_text), "[%c] Apply shader to subs", vr_get_overlay_shader_apply_to_subs(vr) ? 'x' : ' ');
+            draw_text_shadow(apply_subs_item.x + padding_x, y_pos + (item_h - 14) / 2, apply_subs_text, text, win_w, win_h);
 
+            y_pos += item_h;
+            SDL_Rect include_letterbox_item = { menu_rect.x, y_pos + padding_y/2, menu_w, item_h };
+            if (point_in_rect(mouse_x_menu, mouse_y_menu, include_letterbox_item)) {
+                draw_rect(include_letterbox_item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140) }, win_w, win_h);
+            }
+            char include_letterbox_text[256];
+            snprintf(include_letterbox_text, sizeof(include_letterbox_text), "[%c] Include letterbox", vr_get_overlay_shader_include_letterbox(vr) ? 'x' : ' ');
+            draw_text_shadow(include_letterbox_item.x + padding_x, y_pos + (item_h - 14) / 2, include_letterbox_text, text, win_w, win_h);
+        }
+
+
+        if (overlay_alpha > 0.01f) {
             SDL_Color panel =  { THEME_PANEL_COLOR[0],  THEME_PANEL_COLOR[1],  THEME_PANEL_COLOR[2],  (Uint8)(200 * overlay_alpha) };
             SDL_Color text =   { THEME_TEXT_COLOR[0],   THEME_TEXT_COLOR[1],   THEME_TEXT_COLOR[2],   (Uint8)(255 * overlay_alpha) };
             SDL_Color accent = { THEME_ACCENT_COLOR[0], THEME_ACCENT_COLOR[1], THEME_ACCENT_COLOR[2], (Uint8)(230 * overlay_alpha) };
             SDL_Color muted =  { THEME_MUTED_COLOR[0],  THEME_MUTED_COLOR[1],  THEME_MUTED_COLOR[2],  (Uint8)(200 * overlay_alpha) };
 
-            draw_rect(ren, overlay_rect, panel);
+            draw_rect(overlay_rect, panel, win_w, win_h);
 
             double cur = vr ? (dragging_timeline ? drag_time : vr_get_time(vr)) : 0.0;
             double dur = vr ? vr_get_duration(vr) : 0.0;
@@ -5536,7 +5789,7 @@ int main(int argc, char** argv) {
 
             SDL_Rect base = timeline_rect;
             base.h = 6;
-            draw_rect(ren, base, (SDL_Color){ THEME_OVERLAY_COLOR[0], THEME_OVERLAY_COLOR[1], THEME_OVERLAY_COLOR[2], (Uint8)(180 * overlay_alpha) });
+            draw_rect(base, (SDL_Color){ THEME_OVERLAY_COLOR[0], THEME_OVERLAY_COLOR[1], THEME_OVERLAY_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
             if (vr && dur > 0.0) {
                 int chapter_count = get_media_chapter_count(vr);
                 for (int i = 0; i < chapter_count; i++) {
@@ -5544,7 +5797,7 @@ int main(int argc, char** argv) {
                     if (chapter_time < 0.0 || chapter_time > dur) continue;
                     int chapter_x = base.x + (int)((chapter_time / dur) * base.w);
                     SDL_Rect chapter_line = { chapter_x, base.y, THEME_TIMELINE_CHAPTER_MARKER_WIDTH, base.h };
-                    draw_rect(ren, chapter_line, (SDL_Color){ THEME_CHAPTER_MARKER_COLOR[0], THEME_CHAPTER_MARKER_COLOR[1], THEME_CHAPTER_MARKER_COLOR[2], (Uint8)(190 * overlay_alpha) });
+                    draw_rect(chapter_line, (SDL_Color){ THEME_CHAPTER_MARKER_COLOR[0], THEME_CHAPTER_MARKER_COLOR[1], THEME_CHAPTER_MARKER_COLOR[2], (Uint8)(190 * overlay_alpha) }, win_w, win_h);
                 }
                 for (int i = 0; i < bookmark_count; i++) {
                     double bm_time = bookmarks[i].time;
@@ -5564,18 +5817,18 @@ int main(int argc, char** argv) {
                     uint8_t r = (col_rgb >> 16) & 0xFF;
                     uint8_t g = (col_rgb >> 8) & 0xFF;
                     uint8_t b = col_rgb & 0xFF;
-                    draw_rect(ren, bm_line, (SDL_Color){ r, g, b, (Uint8)(230 * overlay_alpha) });
+                    draw_rect(bm_line, (SDL_Color){ r, g, b, (Uint8)(230 * overlay_alpha) }, win_w, win_h);
                 }
             }
             SDL_Rect fill = { base.x, base.y, (int)(base.w * t), base.h };
-            draw_rect(ren, fill, accent);
+            draw_rect(fill, accent, win_w, win_h);
             SDL_Rect handle = { base.x + (int)(base.w * t) - ( THEME_TIMELINE_THUMB_SIZE / 2), base.y - (THEME_TIMELINE_THUMB_SIZE / 3), THEME_TIMELINE_THUMB_SIZE, THEME_TIMELINE_THUMB_SIZE };
-            draw_rect(ren, handle, (SDL_Color){ THEME_TIMELINE_THUMB_COLOR[0], THEME_TIMELINE_THUMB_COLOR[1], THEME_TIMELINE_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) });
+            draw_rect(handle, (SDL_Color){ THEME_TIMELINE_THUMB_COLOR[0], THEME_TIMELINE_THUMB_COLOR[1], THEME_TIMELINE_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
 
             if (vr) {
                 const char* media_title = get_media_title(vr);
                 if (!media_title) media_title = "";
-                draw_text_shadow(ren, margin, base.y - 45, media_title, (SDL_Color){ THEME_MEDIA_TITLE_COLOR[0], THEME_MEDIA_TITLE_COLOR[1], THEME_MEDIA_TITLE_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                draw_text_shadow(margin, base.y - 45, media_title, (SDL_Color){ THEME_MEDIA_TITLE_COLOR[0], THEME_MEDIA_TITLE_COLOR[1], THEME_MEDIA_TITLE_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
             }
 
             if (vr && dur > 0.0) {
@@ -5597,8 +5850,8 @@ int main(int argc, char** argv) {
                         if (hover_x < margin) hover_x = margin;
                         if (hover_y < margin) hover_y = margin;
                         SDL_Rect hover_bg = { hover_x - 4, hover_y - 2, hover_w + 8, hover_h + 4 };
-                        draw_rect(ren, hover_bg, (SDL_Color){ THEME_BOOKMARK_HOVER_BG_COLOR[0], THEME_BOOKMARK_HOVER_BG_COLOR[1], THEME_BOOKMARK_HOVER_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
-                        draw_text_shadow(ren, hover_x, hover_y, hover_text, text);
+                        draw_rect(hover_bg, (SDL_Color){ THEME_BOOKMARK_HOVER_BG_COLOR[0], THEME_BOOKMARK_HOVER_BG_COLOR[1], THEME_BOOKMARK_HOVER_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
+                        draw_text_shadow(hover_x, hover_y, hover_text, text, win_w, win_h);
                     } else {
                         int chapter_idx = -1;
                         double chapter_time = 0.0;
@@ -5620,8 +5873,8 @@ int main(int argc, char** argv) {
                             if (hover_y < margin) hover_y = margin;
 
                             SDL_Rect hover_bg = { hover_x - 4, hover_y - 2, hover_w + 8, hover_h + 4 };
-                            draw_rect(ren, hover_bg, (SDL_Color){ THEME_CHAPTER_HOVER_BG_COLOR[0], THEME_CHAPTER_HOVER_BG_COLOR[1], THEME_CHAPTER_HOVER_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
-                            draw_text_shadow(ren, hover_x, hover_y, hover_text, text);
+                            draw_rect(hover_bg, (SDL_Color){ THEME_CHAPTER_HOVER_BG_COLOR[0], THEME_CHAPTER_HOVER_BG_COLOR[1], THEME_CHAPTER_HOVER_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
+                            draw_text_shadow(hover_x, hover_y, hover_text, text, win_w, win_h);
                         }
                     }
                 }
@@ -5631,23 +5884,23 @@ int main(int argc, char** argv) {
             char right_time[32];
             format_time(cur, left_time, sizeof(left_time));
             format_time(dur, right_time, sizeof(right_time));
-            draw_text_shadow(ren, margin, win_h - overlay_h + 24, left_time, text);
+            draw_text_shadow(margin, win_h - overlay_h + 24, left_time, text, win_w, win_h);
             if (strcmp(right_time, cached_right_time) != 0) {
                 snprintf(cached_right_time, sizeof(cached_right_time), "%s", right_time);
                 TTF_SizeUTF8(ui_font, right_time, &cached_right_time_w, &cached_right_time_h);
             }
             int right_w = cached_right_time_w;
-            draw_text_shadow(ren, win_w - margin - right_w - 40, win_h - overlay_h + 24, right_time, text);
+            draw_text_shadow(win_w - margin - right_w - 40, win_h - overlay_h + 24, right_time, text, win_w, win_h);
 
-            draw_rect(ren, volume_rect, (SDL_Color){ THEME_OVERLAY_COLOR[0], THEME_OVERLAY_COLOR[1], THEME_OVERLAY_COLOR[2], (Uint8)(180 * overlay_alpha) });
+            draw_rect(volume_rect, (SDL_Color){ THEME_OVERLAY_COLOR[0], THEME_OVERLAY_COLOR[1], THEME_OVERLAY_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
             float vol_t = clampf(volume_percent / 200.0f, 0.0f, 1.0f);
             SDL_Rect vol_fill = { volume_rect.x, volume_rect.y + (int)(volume_rect.h * (1.0f - vol_t)), volume_rect.w, (int)(volume_rect.h * vol_t) };
-            draw_rect(ren, vol_fill, accent);
+            draw_rect(vol_fill, accent, win_w, win_h);
             char vol_text[32];
             snprintf(vol_text, sizeof(vol_text), "%d%%", (int)volume_percent);
-            draw_text_shadow(ren, volume_rect.x - 28, volume_rect.y + volume_rect.h + 6, vol_text, muted);
+            draw_text_shadow(volume_rect.x - 28, volume_rect.y + volume_rect.h + 6, vol_text, muted, win_w, win_h);
 
-            draw_rect(ren, hamburger, (SDL_Color){ THEME_HAMBURGER_BG_COLOR[0], THEME_HAMBURGER_BG_COLOR[1], THEME_HAMBURGER_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
+            draw_rect(hamburger, (SDL_Color){ THEME_HAMBURGER_BG_COLOR[0], THEME_HAMBURGER_BG_COLOR[1], THEME_HAMBURGER_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
 
             int line_width  = hamburger.w - THEME_HAMBURGER_LINE_MARGIN * 2;
 
@@ -5668,19 +5921,18 @@ int main(int argc, char** argv) {
                 SDL_Rect shadow = line;
                 shadow.x += THEME_SHADOW_OFFSET;
                 shadow.y += THEME_SHADOW_OFFSET;
-                draw_rect(ren, shadow, shadow_color);
-
-                draw_rect(ren, line, text);
+                draw_rect(shadow, shadow_color, win_w, win_h);
+                draw_rect(line, text, win_w, win_h);
             }
 
             if (menu_open) {
-                draw_rect(ren, menu_panel, (SDL_Color){ THEME_MENU_PANEL_BG_COLOR[0], THEME_MENU_PANEL_BG_COLOR[1], THEME_MENU_PANEL_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
-                draw_rect(ren, audio_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
-                draw_rect(ren, subtitle_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
-                draw_rect(ren, theme_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
-                draw_rect(ren, playback_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
+                draw_rect(menu_panel, (SDL_Color){ THEME_MENU_PANEL_BG_COLOR[0], THEME_MENU_PANEL_BG_COLOR[1], THEME_MENU_PANEL_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
+                draw_rect(audio_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
+                draw_rect(subtitle_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
+                draw_rect(theme_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
+                draw_rect(playback_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
                 if (subtitle_settings_applicable) {
-                    draw_rect(ren, subtitle_settings_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
+                    draw_rect(subtitle_settings_box, (SDL_Color){ THEME_MENU_PANEL_ITEM_BG_COLOR[0], THEME_MENU_PANEL_ITEM_BG_COLOR[1], THEME_MENU_PANEL_ITEM_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
                 }
 
                 char audio_label[160];
@@ -5701,12 +5953,12 @@ int main(int argc, char** argv) {
                 while (end > dot + 1 && *end == '0') *end-- = '\0';
                 snprintf(playback_label, sizeof(playback_label), "Speed: %sx", tmp);
                 snprintf(subtitle_settings_label, sizeof(subtitle_settings_label), "Subtitle Style...");
-                draw_text_shadow(ren, audio_box.x + 8, audio_box.y + 3, audio_label, text);
-                draw_text_shadow(ren, subtitle_box.x + 8, subtitle_box.y + 3, sub_name, text);
-                draw_text_shadow(ren, theme_box.x + 8, theme_box.y + 3, theme_label, text);
-                draw_text_shadow(ren, playback_box.x + 8, playback_box.y + 3, playback_label, text);
+                draw_text_shadow(audio_box.x + 8, audio_box.y + 3, audio_label, text, win_w, win_h);
+                draw_text_shadow(subtitle_box.x + 8, subtitle_box.y + 3, sub_name, text, win_w, win_h);
+                draw_text_shadow(theme_box.x + 8, theme_box.y + 3, theme_label, text, win_w, win_h);
+                draw_text_shadow(playback_box.x + 8, playback_box.y + 3, playback_label, text, win_w, win_h);
                 if (subtitle_settings_applicable) {
-                    draw_text_shadow(ren, subtitle_settings_box.x + 8, subtitle_settings_box.y + 3, subtitle_settings_label, text);
+                    draw_text_shadow(subtitle_settings_box.x + 8, subtitle_settings_box.y + 3, subtitle_settings_label, text, win_w, win_h);
                 }
 
                 const char* menu_hover_tip = NULL;
@@ -5734,7 +5986,7 @@ int main(int argc, char** argv) {
                     if (audio_scroll > max_scroll) audio_scroll = max_scroll;
                     if (audio_scroll < 0) audio_scroll = 0;
                     
-                    draw_rect(ren, list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                    draw_rect(list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
                     int audio_y_cursor = 0;
                     for (int i = 0; i < display_count; i++) {
                         int row = audio_scroll + i;
@@ -5743,43 +5995,43 @@ int main(int argc, char** argv) {
 
                         if (row < count) {
                             if (vr->current_audio == row) {
-                                draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                                draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                             }
-                            draw_text_shadow(ren, item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, vr_get_audio_track_name(vr, row), text);
+                            draw_text_shadow(item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, vr_get_audio_track_name(vr, row), text, win_w, win_h);
                         } else if (row == count) {
                             SDL_Rect sep = { item.x + 6, item.y + row_h / 2, item.w - 12, 1 };
-                            draw_rect(ren, sep, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], (Uint8)(190 * overlay_alpha) });
+                            draw_rect(sep, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], (Uint8)(190 * overlay_alpha) }, win_w, win_h);
                         } else if (row == count + 1) {
                             char line[160];
                             snprintf(line, sizeof(line), "[%c] Audio OS Passthrough", audio_os_passthrough ? 'x' : ' ');
                             if (point_in_rect(mouse_x_menu, mouse_y_menu, item)) {
-                                draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) });
+                                draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) }, win_w, win_h);
                                 menu_hover_tip = "Send supported encoded audio to output without mixer resampling.";
                                 menu_hover_tip_x = item.x;
                                 menu_hover_tip_y = item.y;
                             }
-                            draw_text_shadow(ren, item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text);
+                            draw_text_shadow(item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text, win_w, win_h);
                         } else if (row == count + 2) {
                             char line[160];
                             snprintf(line, sizeof(line), "[%c] Night Mode", night_mode ? 'x' : ' ');
                             if (point_in_rect(mouse_x_menu, mouse_y_menu, item)) {
-                                draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) });
+                                draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) }, win_w, win_h);
                                 menu_hover_tip = "Compress loud peaks so dialogue stays more consistent at low volume.";
                                 menu_hover_tip_x = item.x;
                                 menu_hover_tip_y = item.y;
                             }
-                            draw_text_shadow(ren, item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text);
+                            draw_text_shadow(item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text, win_w, win_h);
                         }
                         audio_y_cursor += row_h;
                     }
                     
                     if (total > max_items) {
                         SDL_Rect scrollbar_bg = { list.x + list.w - THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, list.y, THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, list.h };
-                        draw_rect(ren, scrollbar_bg, (SDL_Color){ THEME_SCROLLBAR_BG_COLOR[0], THEME_SCROLLBAR_BG_COLOR[1], THEME_SCROLLBAR_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
+                        draw_rect(scrollbar_bg, (SDL_Color){ THEME_SCROLLBAR_BG_COLOR[0], THEME_SCROLLBAR_BG_COLOR[1], THEME_SCROLLBAR_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
                         int scroll_h = (max_items * list.h) / total;
                         int scroll_y = list.y + (audio_scroll * list.h) / total;
                         SDL_Rect scrollbar = { list.x + list.w - THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, scroll_y, THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, scroll_h };
-                        draw_rect(ren, scrollbar, (SDL_Color){ THEME_SCROLLBAR_THUMB_COLOR[0], THEME_SCROLLBAR_THUMB_COLOR[1], THEME_SCROLLBAR_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                        draw_rect(scrollbar, (SDL_Color){ THEME_SCROLLBAR_THUMB_COLOR[0], THEME_SCROLLBAR_THUMB_COLOR[1], THEME_SCROLLBAR_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
                     }
                 }
 
@@ -5798,7 +6050,7 @@ int main(int argc, char** argv) {
                         list.y = win_h - list.h;
                         if (list.y < margin) list.y = margin;
                     }
-                    draw_rect(ren, list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                    draw_rect(list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
 
                     int mouse_x, mouse_y;
                     SDL_GetMouseState(&mouse_x, &mouse_y);
@@ -5808,31 +6060,31 @@ int main(int argc, char** argv) {
                     if (subtitle_scroll == 0) {
                         SDL_Rect off_item = { list.x, list.y, list.w - scrollbar_w, item_h };
                         if (vr->current_subtitle < 0)
-                            draw_rect(ren, off_item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                            draw_rect(off_item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                         {
                             int item_hovered = (mouse_x >= off_item.x && mouse_x < off_item.x + off_item.w &&
                                                 mouse_y >= off_item.y && mouse_y < off_item.y + off_item.h);
-                            draw_text_marquee(ren,
+                            draw_text_marquee(
                                 off_item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X,
                                 off_item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y,
                                 text_max_w, "Subtitles: Off", text,
-                                &subtitle_marquee[0], item_hovered, now);
+                                &subtitle_marquee[0], item_hovered, now, win_w, win_h);
                         }
                         for (int i = 1; i < display_count; i++) {
                             int idx = (subtitle_scroll + i) - 1;
                             if (idx >= 0 && idx < count) {
                                 SDL_Rect item = { list.x, list.y + i * item_h, list.w - scrollbar_w, item_h };
                                 if (vr->current_subtitle == idx)
-                                    draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                                    draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                                 int marquee_slot = idx + 1;
                                 if (marquee_slot < 64) {
                                     int item_hovered = (mouse_x >= item.x && mouse_x < item.x + item.w &&
                                                         mouse_y >= item.y && mouse_y < item.y + item.h);
-                                    draw_text_marquee(ren,
+                                    draw_text_marquee(
                                         item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X,
                                         item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y,
                                         text_max_w, vr_get_subtitle_track_name(vr, idx), text,
-                                        &subtitle_marquee[marquee_slot], item_hovered, now);
+                                        &subtitle_marquee[marquee_slot], item_hovered, now, win_w, win_h);
                                 } else {
                                     nob_log(NOB_ERROR, "Subtitle marquee slot %d exceeds max of 64", marquee_slot);
                                 }
@@ -5844,16 +6096,16 @@ int main(int argc, char** argv) {
                             if (idx >= 0 && idx < count) {
                                 SDL_Rect item = { list.x, list.y + i * item_h, list.w - scrollbar_w, item_h };
                                 if (vr->current_subtitle == idx)
-                                    draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                                    draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                                 int marquee_slot = idx + 1;
                                 if (marquee_slot < 64) {
                                     int item_hovered = (mouse_x >= item.x && mouse_x < item.x + item.w &&
                                                         mouse_y >= item.y && mouse_y < item.y + item.h);
-                                    draw_text_marquee(ren,
+                                    draw_text_marquee(
                                         item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X,
                                         item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y,
                                         text_max_w, vr_get_subtitle_track_name(vr, idx), text,
-                                        &subtitle_marquee[marquee_slot], item_hovered, now);
+                                        &subtitle_marquee[marquee_slot], item_hovered, now, win_w, win_h);
                                 } else {
                                     nob_log(NOB_ERROR, "Subtitle marquee slot %d exceeds max of 64", marquee_slot);
                                 }
@@ -5863,11 +6115,11 @@ int main(int argc, char** argv) {
 
                     if ((count + 1) > max_items) {
                         SDL_Rect scrollbar_bg = { list.x + list.w - THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, list.y, THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, list.h };
-                        draw_rect(ren, scrollbar_bg, (SDL_Color){ THEME_SCROLLBAR_BG_COLOR[0], THEME_SCROLLBAR_BG_COLOR[1], THEME_SCROLLBAR_BG_COLOR[2], (Uint8)(200 * overlay_alpha) });
+                        draw_rect(scrollbar_bg, (SDL_Color){ THEME_SCROLLBAR_BG_COLOR[0], THEME_SCROLLBAR_BG_COLOR[1], THEME_SCROLLBAR_BG_COLOR[2], (Uint8)(200 * overlay_alpha) }, win_w, win_h);
                         int scroll_h = (max_items * list.h) / (count + 1);
                         int scroll_y = list.y + (subtitle_scroll * list.h) / (count + 1);
                         SDL_Rect scrollbar = { list.x + list.w - THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, scroll_y, THEME_MENU_DROPDOWN_SCROLLBAR_WIDTH, scroll_h };
-                        draw_rect(ren, scrollbar, (SDL_Color){ THEME_SCROLLBAR_THUMB_COLOR[0], THEME_SCROLLBAR_THUMB_COLOR[1], THEME_SCROLLBAR_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                        draw_rect(scrollbar, (SDL_Color){ THEME_SCROLLBAR_THUMB_COLOR[0], THEME_SCROLLBAR_THUMB_COLOR[1], THEME_SCROLLBAR_THUMB_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
                     }
                 }
 
@@ -5882,7 +6134,7 @@ int main(int argc, char** argv) {
                         (theme_count + 3) * item_h + item_h / 2
                     };
                     if (list.x < margin) list.x = margin;
-                    draw_rect(ren, list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                    draw_rect(list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
                     char current_theme[256];
                     snprintf(current_theme, sizeof(current_theme), "%s", THEME_FILE);
                     size_t cl = strlen(current_theme);
@@ -5893,26 +6145,26 @@ int main(int argc, char** argv) {
                         if (strcmp(theme_names[i], current_theme) == 0) {
                             theme_found = true;
                             SDL_Rect item = { list.x, list.y + i * item_h, list.w, item_h };
-                            draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                            draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                         }
-                        draw_text_shadow(ren,
+                        draw_text_shadow(
                             list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X,
                             list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * i,
-                            theme_names[i], text);
+                            theme_names[i], text, win_w, win_h);
                     }
                     if (!theme_found) {
                         SDL_Rect item = { list.x, list.y + theme_count * item_h, list.w, item_h };
-                        draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) });
+                        draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(180 * overlay_alpha) }, win_w, win_h);
                     }
-                    draw_text_shadow(ren,
+                    draw_text_shadow(
                         list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X,
                         list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * theme_count,
-                        "Custom", text);
+                        "Custom", text, win_w, win_h);
 
                     {
                         SDL_Rect sep = { list.x + 6, list.y + item_h * (theme_count + 1), list.w - 12, item_h / 2 };
                         SDL_Rect sep_line = { sep.x, sep.y + sep.h / 2, sep.w, 1 };
-                        draw_rect(ren, sep_line, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], (Uint8)(190 * overlay_alpha) });
+                        draw_rect(sep_line, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], (Uint8)(190 * overlay_alpha) }, win_w, win_h);
                     }
 
                     {
@@ -5920,7 +6172,7 @@ int main(int argc, char** argv) {
                         char line[160];
                         snprintf(line, sizeof(line), "[%c] Blackout Mode", blackout_mode ? 'x' : ' ');
                         if (point_in_rect(mouse_x_menu, mouse_y_menu, item)) {
-                            draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) });
+                            draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) }, win_w, win_h);
                             #if !BLACKOUT_MODE_TURN_OFF_MONITOR
                             menu_hover_tip = "When fullscreen, black out the other monitors with borderless windows.";
                             #else
@@ -5929,7 +6181,7 @@ int main(int argc, char** argv) {
                             menu_hover_tip_x = item.x;
                             menu_hover_tip_y = item.y;
                         }
-                        draw_text_shadow(ren, item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text);
+                        draw_text_shadow(item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text, win_w, win_h);
                     }
 
                     {
@@ -5937,12 +6189,12 @@ int main(int argc, char** argv) {
                         char line[160];
                         snprintf(line, sizeof(line), "[%c] Ambient Glow", ambient_glow ? 'x' : ' ');
                         if (point_in_rect(mouse_x_menu, mouse_y_menu, item)) {
-                            draw_rect(ren, item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) });
+                            draw_rect(item, (SDL_Color){ THEME_LIST_ITEM_BG_COLOR[0], THEME_LIST_ITEM_BG_COLOR[1], THEME_LIST_ITEM_BG_COLOR[2], (Uint8)(140 * overlay_alpha) }, win_w, win_h);
                             menu_hover_tip = "Project edge colors onto the black bars as a soft ambilight glow.";
                             menu_hover_tip_x = item.x;
                             menu_hover_tip_y = item.y;
                         }
-                        draw_text_shadow(ren, item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text);
+                        draw_text_shadow(item.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, item.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, line, text, win_w, win_h);
                     }
                 }
 
@@ -5955,15 +6207,15 @@ int main(int argc, char** argv) {
                         list.y = win_h - list.h;
                         if (list.y < 0) list.y = 0;
                     }
-                    draw_rect(ren, list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, "0.5x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h, "0.75x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 2, "1.0x (Normal)", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 3, "1.25x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 4, "1.5x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 5, "2.0x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 6, "3.0x", text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 7, "5.0x", text);
+                    draw_rect(list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, "0.5x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h, "0.75x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 2, "1.0x (Normal)", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 3, "1.25x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 4, "1.5x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 5, "2.0x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 6, "3.0x", text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 7, "5.0x", text, win_w, win_h);
                 }
 
                 if (subtitle_settings_menu_open && subtitle_settings_applicable) {
@@ -5974,7 +6226,7 @@ int main(int argc, char** argv) {
                         list.y = win_h - list.h;
                         if (list.y < 0) list.y = 0;
                     }
-                    draw_rect(ren, list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                    draw_rect(list, (SDL_Color){ THEME_LIST_BG_COLOR[0], THEME_LIST_BG_COLOR[1], THEME_LIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
 
                     char row0[128];
                     char row1[128];
@@ -5982,9 +6234,9 @@ int main(int argc, char** argv) {
                     snprintf(row0, sizeof(row0), "Color: %s", subtitle_override_color_labels[subtitle_color_idx]);
                     snprintf(row1, sizeof(row1), "Size: %s", subtitle_override_size_labels[subtitle_size_idx]);
                     snprintf(row2, sizeof(row2), "Position: %s", subtitle_override_move_labels[subtitle_move_idx]);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, row0, text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h, row1, text);
-                    draw_text_shadow(ren, list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 2, row2, text);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y, row0, text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h, row1, text, win_w, win_h);
+                    draw_text_shadow(list.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, list.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * 2, row2, text, win_w, win_h);
 
                     if (subtitle_settings_value_menu_open && subtitle_settings_value_menu_row >= 0) {
                         int value_count = 0;
@@ -5999,14 +6251,14 @@ int main(int argc, char** argv) {
                                 vlist.y = win_h - vlist.h;
                                 if (vlist.y < 0) vlist.y = 0;
                             }
-                            draw_rect(ren, vlist, (SDL_Color){ THEME_SUBTITLE_VLIST_BG_COLOR[0], THEME_SUBTITLE_VLIST_BG_COLOR[1], THEME_SUBTITLE_VLIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) });
+                            draw_rect(vlist, (SDL_Color){ THEME_SUBTITLE_VLIST_BG_COLOR[0], THEME_SUBTITLE_VLIST_BG_COLOR[1], THEME_SUBTITLE_VLIST_BG_COLOR[2], (Uint8)(220 * overlay_alpha) }, win_w, win_h);
 
                             for (int i = 0; i < value_count; i++) {
                                 const char* label = "";
                                 if (subtitle_settings_value_menu_row == 0) label = subtitle_override_color_labels[i];
                                 if (subtitle_settings_value_menu_row == 1) label = subtitle_override_size_labels[i];
                                 if (subtitle_settings_value_menu_row == 2) label = subtitle_override_move_labels[i];
-                                draw_text_shadow(ren, vlist.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, vlist.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * i, label, text);
+                                draw_text_shadow(vlist.x + THEME_MENU_DROPDOWN_TEXT_PADDING_X, vlist.y + THEME_MENU_DROPDOWN_TEXT_PADDING_Y + item_h * i, label, text, win_w, win_h);
                             }
                         }
                     }
@@ -6024,8 +6276,8 @@ int main(int argc, char** argv) {
                     };
                     if (tip.x < margin) tip.x = margin;
                     if (tip.y < margin) tip.y = margin;
-                    draw_rect(ren, tip, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], (Uint8)(235 * overlay_alpha) });
-                    draw_text_shadow(ren, tip.x + 6, tip.y + 3, menu_hover_tip, text);
+                    draw_rect(tip, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], (Uint8)(235 * overlay_alpha) }, win_w, win_h);
+                    draw_text_shadow(tip.x + 6, tip.y + 3, menu_hover_tip, text, win_w, win_h);
                 }
             }
         }
@@ -6033,7 +6285,7 @@ int main(int argc, char** argv) {
         pause_alpha = lerpf(pause_alpha, paused ? 1.0f : 0.0f, clampf(dt * 6.0f, 0.0f, 1.0f));
         if (pause_alpha > 0.01f && !ti.active) {
             SDL_Color pcol = { THEME_PAUSED_TEXT_COLOR[0], THEME_PAUSED_TEXT_COLOR[1], THEME_PAUSED_TEXT_COLOR[2], (Uint8)(255 * pause_alpha) };
-            draw_text_shadow(ren, 20, 20, "PAUSED", pcol);
+            draw_text_shadow(20, 20, "PAUSED", pcol, win_w, win_h);
         }
 
         Uint32 now_ticks = SDL_GetTicks();
@@ -6046,13 +6298,13 @@ int main(int argc, char** argv) {
             }
             if (flash_alpha > 0.01f) {
                 SDL_Color fcol = { THEME_FLASH_TEXT_COLOR[0], THEME_FLASH_TEXT_COLOR[1], THEME_FLASH_TEXT_COLOR[2], (Uint8)(220 * flash_alpha) };
-                draw_text_shadow(ren, 20, 56, flash_text, fcol);
+                draw_text_shadow(20, 56, flash_text, fcol, win_w, win_h);
             }
         }
 
         if (vr && playback_speed > 2.0f) {
             SDL_Color acol = { THEME_ACOL_TEXT_COLOR[0], THEME_ACOL_TEXT_COLOR[1], THEME_ACOL_TEXT_COLOR[2], THEME_ACOL_TEXT_ALPHA };
-            draw_text_shadow(ren, 20, 92, "Audio disabled at high speed", acol);
+            draw_text_shadow(20, 92, "Audio disabled at high speed", acol, win_w, win_h);
         }
 
         if (bm_ctx_open) {
@@ -6063,8 +6315,7 @@ int main(int argc, char** argv) {
             if (cx + CTX_W > win_w) cx = win_w - CTX_W;
             if (cy + total_h > win_h) cy = win_h - total_h;
             SDL_Rect ctxbg = { cx, cy, CTX_W, total_h };
-            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-            draw_rect(ren, ctxbg, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], 240 });
+            draw_rect(ctxbg, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], 240 }, win_w, win_h);
             SDL_Rect r0 = { cx, cy, CTX_W, CTX_ITEM_H };
             SDL_Rect r1 = { cx, cy + CTX_ITEM_H, CTX_W, CTX_ITEM_H };
             SDL_Rect r2 = { cx, cy + CTX_ITEM_H * 2 + 8, CTX_W, CTX_ITEM_H };
@@ -6073,18 +6324,18 @@ int main(int argc, char** argv) {
             SDL_GetMouseState(&mx2, &my2);
             if (point_in_rect(mx2, my2, ctxbg)) {
                 if (my2 < cy + CTX_ITEM_H) {
-                    draw_rect(ren, r0, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 });
+                    draw_rect(r0, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 }, win_w, win_h);
                 } else if (my2 < cy + CTX_ITEM_H * 2) {
-                    draw_rect(ren, r1, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 });
+                    draw_rect(r1, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 }, win_w, win_h);
                 } else if (my2 >= cy + CTX_ITEM_H * 2 + 8) {
-                    draw_rect(ren, r2, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 });
+                    draw_rect(r2, (SDL_Color){ THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 }, win_w, win_h);
                 }
             }
-            draw_text_shadow(ren, cx + 8, cy + 4, "Rename", text_col);
-            draw_text_shadow(ren, cx + 8, cy + CTX_ITEM_H + 4, "Change Color", text_col);
+            draw_text_shadow(cx + 8, cy + 4, "Rename", text_col, win_w, win_h);
+            draw_text_shadow(cx + 8, cy + CTX_ITEM_H + 4, "Change Color", text_col, win_w, win_h);
             SDL_Rect sep = { cx + 4, cy + CTX_ITEM_H * 2 + 4, CTX_W - 8, 1 };
-            draw_rect(ren, sep, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], 160 });
-            draw_text_shadow(ren, cx + 8, cy + CTX_ITEM_H * 2 + 10, "Remove", text_col);
+            draw_rect(sep, (SDL_Color){ THEME_MUTED_COLOR[0], THEME_MUTED_COLOR[1], THEME_MUTED_COLOR[2], 160 }, win_w, win_h);
+            draw_text_shadow(cx + 8, cy + CTX_ITEM_H * 2 + 10, "Remove", text_col, win_w, win_h);
             #undef CTX_ITEM_H
             #undef CTX_W
         }
@@ -6100,12 +6351,11 @@ int main(int argc, char** argv) {
             int panel_x = (win_w - panel_w) / 2;
             int panel_y = (win_h - panel_h) / 2;
             SDL_Rect panel = { panel_x, panel_y, panel_w, panel_h };
-            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-            draw_rect(ren, panel, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], 240 });
+            draw_rect(panel, (SDL_Color){ THEME_CONTEXT_MENU_BG_COLOR[0], THEME_CONTEXT_MENU_BG_COLOR[1], THEME_CONTEXT_MENU_BG_COLOR[2], 240 }, win_w, win_h);
             SDL_Color kbd_text = { THEME_TEXT_COLOR[0], THEME_TEXT_COLOR[1], THEME_TEXT_COLOR[2], 255 };
             SDL_Color kbd_key_bg = { THEME_OVERLAY_COLOR[0], THEME_OVERLAY_COLOR[1], THEME_OVERLAY_COLOR[2], 220 };
             SDL_Color kbd_hl = { THEME_CONTEXT_MENU_ITEM_HL[0], THEME_CONTEXT_MENU_ITEM_HL[1], THEME_CONTEXT_MENU_ITEM_HL[2], 200 };
-            draw_text_shadow(ren, panel_x + 12, panel_y + 8, "Keyboard Shortcuts  (? to close)", kbd_text);
+            draw_text_shadow(panel_x + 12, panel_y + 8, "Keyboard Shortcuts  (? to close)", kbd_text, win_w, win_h);
             int inner_y = panel_y + 30;
             int max_visible = (panel_h - 30) / item_h;
             int max_scroll_kbd = kbd_entry_count - max_visible;
@@ -6120,29 +6370,25 @@ int main(int argc, char** argv) {
                 int by = inner_y + i * item_h;
                 int bx = panel_x + 12;
                 SDL_Rect btn = { bx, by + btn_y_pad, key_col_w, item_h - btn_y_pad * 2 };
-                if (point_in_rect(mx_r, my_r, btn)) draw_rect(ren, btn, kbd_hl);
-                else if (kbd_last_pressed == entry_idx && SDL_GetTicks() < kbd_press_until) draw_rect(ren, btn, kbd_hl);
-                else draw_rect(ren, btn, kbd_key_bg);
-                draw_text_shadow(ren, btn.x + 6, btn.y - 1, display_kbd((KbdEntry*)(&(kbd_entries[entry_idx]))), kbd_text);
-                draw_text_shadow(ren, bx + key_col_w + 10, by + btn_y_pad + 3, kbd_entries[entry_idx].desc, kbd_text);
+                if (point_in_rect(mx_r, my_r, btn)) draw_rect(btn, kbd_hl, win_w, win_h);
+                else if (kbd_last_pressed == entry_idx && SDL_GetTicks() < kbd_press_until) draw_rect(btn, kbd_hl, win_w, win_h);
+                else draw_rect(btn, kbd_key_bg, win_w, win_h);
+                draw_text_shadow(btn.x + 6, btn.y - 1, display_kbd((KbdEntry*)(&(kbd_entries[entry_idx]))), kbd_text, win_w, win_h);
+                draw_text_shadow(bx + key_col_w + 10, by + btn_y_pad + 3, kbd_entries[entry_idx].desc, kbd_text, win_w, win_h);
             }
         }
 
         if (ti.active) {
-            text_input_draw(ren, &ti);
+            text_input_draw(&ti, win_w, win_h);
         }
 
         if (using_zoom_tex) {
-            SDL_SetRenderTarget(ren, NULL);
-            SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-            SDL_RenderClear(ren);
-            SDL_Rect dst = {
-                (int)draw_zoom_ox,
-                (int)draw_zoom_oy,
-                (int)(win_w * draw_zoom),
-                (int)(win_h * draw_zoom)
-            };
-            SDL_RenderCopy(ren, draw_zoom_tex, NULL, &dst);
+            gl_render_texture(draw_zoom_tex,
+                              (int)draw_zoom_ox,
+                              (int)draw_zoom_oy,
+                              (int)(win_w * draw_zoom),
+                              (int)(win_h * draw_zoom),
+                              win_w, win_h);
         }
 
         Uint32 vr_target_frame_ms = (vr && vr->target_frame_ms > 0)
@@ -6152,7 +6398,7 @@ int main(int argc, char** argv) {
             SDL_Delay(vr_target_frame_ms - frame_ms);
         }
 
-        SDL_RenderPresent(ren);
+        SDL_GL_SwapWindow(win);
     }
 
 #ifdef _WIN32
@@ -6200,13 +6446,14 @@ int main(int argc, char** argv) {
     g_prev_menu_wndproc = NULL;
     g_menu_vr_ptr = NULL;
     g_menu_win = NULL;
-    g_menu_ren = NULL;
+    g_menu_gl_context = NULL;
     g_menu_paused_ptr = NULL;
     g_menu_playback_speed_ptr = NULL;
     g_menu_ambient_glow_ptr = NULL;
+    g_menu_is_active = false;
 #endif
     draw_free(&draw_state);
-    SDL_DestroyRenderer(ren);
+    SDL_GL_DeleteContext(gl_context);
     SDL_DestroyWindow(win);
     SDL_Quit();
     #if SAVE_FILE
